@@ -1,0 +1,7 @@
+/target/
+/downloads/
+*.json.tmp
+*.json.bak
+*.toml.bak
+.mcp.json
+.DS_Store

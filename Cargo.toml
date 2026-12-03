@@ -1,0 +1,70 @@
+[package]
+name = "hauler"
+version = "0.2.0"
+edition = "2021"
+description = "Agent-native high-performance downloader: pure Rust, MCP stdio + CLI, multi-connection Range download with mirror routing"
+license = "MIT"
+
+[[bin]]
+name = "hauler"
+path = "src/main.rs"
+
+[dependencies]
+# async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync", "net", "signal"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+futures = "0.3"
+
+# HTTP client: rustls for a pure-Rust TLS (no OpenSSL dependency)
+# No gzip/brotli: Range downloads must preserve exact bytes (no transparent decompression)
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "json"] }
+
+# serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# error handling
+anyhow = "1"
+thiserror = "2"
+
+# hashing for integrity verification
+sha2 = "0.10"
+# git blob ids are SHA-1: lets repo mode verify every file against the tree API
+sha1 = "0.10"
+hex = "0.4"
+
+# MCP SDK: only server + stdio transport + macros; disable default features (chrono) for smaller binary
+rmcp = { version = "3", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+schemars = "1"
+
+# logging to stderr only (stdout reserved for JSON)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# URL parsing
+url = "2"
+
+# BitTorrent / magnet (feature "bt"): production-grade engine, keeps default build lean.
+# rust-tls instead of the default native-tls: no OpenSSL, consistent with the HTTP path.
+librqbit = { version = "9", default-features = false, features = ["rust-tls"], optional = true }
+
+# Optional GUI (feature "gui"): agent scenarios do NOT compile these.
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"], optional = true }
+egui = { version = "0.31", optional = true }
+
+[features]
+default = []
+gui = ["dep:eframe", "dep:egui"]
+bt = ["dep:librqbit"]
+# Everything a desktop user wants; agents only need the default build.
+full = ["gui", "bt"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

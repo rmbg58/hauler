@@ -1,0 +1,59 @@
+# 变更记录
+
+遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## 0.2.0 — 2026-12-03
+
+一键接入与可靠性加固。
+
+**新增**
+
+- `hauler install`：自动检测本机的 MCP 客户端（Claude Desktop / Cursor / Windsurf / Cline / Codex / Claude Code）
+  与 skill 目录，把 hauler 注册进去；幂等合并、写入前备份、`--dry-run` / `--print` / `--uninstall`。
+- 随安装写入的 `SKILL.md`，内含"何时该用 hauler、结果里哪个字段代表成功"的判断依据。
+- `scripts/install.sh` / `scripts/install.ps1`：一行命令装完，下载后按随发布的 SHA-256 校验。
+- `hauler repo`：GitHub 仓库逐文件下载 —— 每文件并行、每文件 git blob SHA-1 校验、每文件续传、blob 级去重。
+- `--mirror-auth`：显式允许把请求头发给镜像主机（默认禁止）。
+- `diagnose` 输出 `chosen_url` / `mirrors_tried` / `authenticated` 等字段。
+
+**修复**
+
+- 响应体被截断时不再报告为完成：已知长度的分片必须在字节数凑齐后才置 `done`。
+- 流式下载续传不再把断点之前的内容写成零；服务端不认 Range 时丢弃已有部分重下，而不是追加。
+- 任务状态为 `complete` 但输出文件已被删除时，`start` 会重新下载，而不是直接返回旧的"成功"。
+- 所有失败路径都会把任务置为 `error` 并记录原因，不再让任务永远停在 `active`。
+- 续传前比对 `ETag` / `Last-Modified` / 长度，远端已变更时作废旧分片，避免新旧字节拼接。
+- 分片级空闲超时（60 秒），对端挂住不再让任务永久占用。
+- HTTP 416 给出明确原因，而不是笼统的"所有候选失败"。
+- 状态文件损坏或被截断时不再被静默当成"没有任务"（那样下一次写入会清空全部任务）：
+  保留副本为 `tasks.json.corrupt` 并告警。
+- 每个进程使用独立的临时文件写状态，两个进程同时写入不会再产生截断的 `tasks.json`。
+- 输出目录不可写、文件无法打开或读取时，任务置为 `error` 并记录原因，不再永远停在 `active`。
+- 响应体比申请的字节区间更长时截断在分片边界，不会写进相邻分片造成两个写入者互相覆盖。
+- 长驻进程（MCP 服务、GUI）对其它进程刚创建的任务执行 `start` / `pause` / `cancel`
+  不再返回 "not found"。
+- `wait` 不会对另一个进程正在下载的任务再启动一个写入者（改为观察输出文件的写入时间）。
+- 限速的突发额度不再超过一秒的量：`--max-speed 1K` 之前允许 64 KiB 的突发。
+- Codex 配置里手写的 `[mcp_servers.hauler]` 表会被识别，不会再追加一份导致 TOML 重复键。
+- 零字节文件残留的 `.hauler-part` 会被清理，不再因为一次 416 判为失败。
+- MCP 工具的错误输出改为 JSON 序列化，原因里带引号或换行时不再产生非法 JSON。
+- `repo` 模式拒绝绝对路径、`..`、空名与 NUL，压缩包无法写到目标目录之外。
+- `repo` 模式 Range 写入越界与短响应会失败而不是静默接受。
+- 请求强制 `Accept-Encoding: identity`，Range 偏移始终对应原始字节。
+- **凭据不再发给镜像主机**：名字里带 `auth` / `cookie` / `token` / `key` / `secret` / `session` /
+  `signature` / `credential` / `password` 的请求头只在请求原站时发送。
+
+**变更**
+
+- 多个进程共用 `tasks.json` 时按单调序列号合并状态，暂停/恢复不会再互相覆盖。
+- `--help` 补全所有参数说明。
+
+## 0.1.0 — 2026-12-03
+
+首个版本。
+
+- 纯 Rust 下载内核：tokio + reqwest(rustls)，多连接 Range 分片，镜像探测优选，断点续传。
+- MCP stdio 服务（9 个工具）与 CLI，全部输出纯 JSON。
+- SHA-256 校验、实时速度与 ETA、分片级自动重试（指数退避）。
+- 可选 egui 原生 GUI（`--features gui`），可选 BitTorrent / 磁力（`--features bt`）。
+- 五平台 CI：macOS arm64 / macOS x86_64 / Linux gnu / Linux musl / Windows，自动发布 Release。

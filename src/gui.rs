@@ -1,0 +1,1178 @@
+//! Optional lightweight GUI (feature "gui"). Agent scenarios never compile this module.
+//!
+//! Design: macOS / Apple HIG. Three rules drive the layout:
+//!
+//!   1. **Hierarchy by weight and colour, not by boxes.** One primary action
+//!      (filled accent button), everything else is quiet. Secondary fields
+//!      (connections / rate limit / token) are hidden behind one disclosure row
+//!      so the default state is three controls, not seven.
+//!   2. **Show decisions, not internals.** A task row leads with the file name
+//!      and its state; the task id, the mirror list and the byte counters that
+//!      nobody acts on are demoted to a tooltip. A number earns its place only if
+//!      it changes what you would do next.
+//!   3. **Space is the separator.** Cards on a grouped background, one hairline
+//!      between chrome and content - no nested bordered boxes.
+//!
+//! Two platform traps this module has to handle, both learned the hard way:
+//!
+//!   * **CJK glyphs.** egui's bundled fonts contain no Han characters at all, so
+//!     Chinese renders as tofu unless a CJK face is installed explicitly. We load
+//!     SF Pro for Latin and a system CJK face for Han, then fall back to English
+//!     labels if no CJK face exists.
+//!   * **Never block the UI thread on the network.** `submit()` runs HEAD probes
+//!     to rank mirrors; doing that inside `update()` freezes the window. Every
+//!     network call is spawned onto the tokio runtime.
+use crate::app::App;
+use crate::model::{TaskResult, TaskStatus};
+use crate::ratelimit::parse_speed;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
+    Stroke, TextStyle, Vec2,
+};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ---------------------------------------------------------------- typography
+
+/// Latin faces, most preferred first. SF is the system face on macOS.
+const LATIN_FONTS: &[&str] = &[
+    "/System/Library/Fonts/SFNS.ttf",
+    "/System/Library/Fonts/HelveticaNeue.ttc",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+];
+
+/// Named font family used for runs that mix Han and digits (see `install_fonts`).
+const CJK_UI: &str = "ui-cjk";
+
+/// Faces that contain Han glyphs, most preferred first.
+const CJK_FONTS: &[&str] = &[
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+];
+
+// ------------------------------------------------------------------- palette
+
+/// Apple system colours. Two fixed palettes rather than live theme following:
+/// a native window repainting its whole palette mid-session looks worse than
+/// simply matching the appearance that was active at launch.
+#[derive(Clone)]
+struct Palette {
+    /// Grouped background behind the cards.
+    bg: Color32,
+    /// Card / chrome surface.
+    surface: Color32,
+    /// Hairline between chrome and content.
+    separator: Color32,
+    /// Primary label colour.
+    text: Color32,
+    /// Secondary label colour (metrics, captions).
+    secondary: Color32,
+    /// Tertiary - disabled, placeholder.
+    tertiary: Color32,
+    /// Filled control background (secondary buttons).
+    control: Color32,
+    control_hover: Color32,
+    /// Progress track.
+    track: Color32,
+    /// Text field fill. Sits on `surface`, so it must differ from it but stay
+    /// quiet - Apple uses a flat grey well, not a bordered box.
+    field: Color32,
+    accent: Color32,
+    green: Color32,
+    orange: Color32,
+    red: Color32,
+}
+
+impl Palette {
+    fn light() -> Self {
+        Self {
+            bg: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+            surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            separator: Color32::from_rgb(0xE3, 0xE3, 0xE8),
+            text: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+            secondary: Color32::from_rgb(0x86, 0x86, 0x8B),
+            tertiary: Color32::from_rgb(0xB8, 0xB8, 0xBE),
+            control: Color32::from_rgb(0xE9, 0xE9, 0xEE),
+            control_hover: Color32::from_rgb(0xDE, 0xDE, 0xE4),
+            track: Color32::from_rgb(0xE6, 0xE6, 0xEB),
+            field: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+            accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
+            green: Color32::from_rgb(0x34, 0xC7, 0x59),
+            orange: Color32::from_rgb(0xFF, 0x95, 0x00),
+            red: Color32::from_rgb(0xFF, 0x3B, 0x30),
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            bg: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+            surface: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+            separator: Color32::from_rgb(0x38, 0x38, 0x3A),
+            text: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+            secondary: Color32::from_rgb(0x98, 0x98, 0x9D),
+            tertiary: Color32::from_rgb(0x63, 0x63, 0x68),
+            control: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+            control_hover: Color32::from_rgb(0x48, 0x48, 0x4A),
+            track: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+            field: Color32::from_rgb(0x1E, 0x1E, 0x20),
+            accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
+            green: Color32::from_rgb(0x30, 0xD1, 0x58),
+            orange: Color32::from_rgb(0xFF, 0x9F, 0x0A),
+            red: Color32::from_rgb(0xFF, 0x45, 0x3A),
+        }
+    }
+}
+
+/// Read the appearance that was active when the app launched.
+fn system_is_dark() -> bool {
+    if let Ok(v) = std::env::var("HAULER_THEME") {
+        return v.eq_ignore_ascii_case("dark");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+        {
+            return String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark");
+        }
+    }
+    false
+}
+
+// --------------------------------------------------------------------- fonts
+
+fn install_fonts(ctx: &egui::Context) -> bool {
+    let mut fonts = egui::FontDefinitions::default();
+
+    let mut order: Vec<String> = Vec::new();
+    for (name, candidates) in [("latin", LATIN_FONTS), ("cjk", CJK_FONTS)] {
+        for p in candidates {
+            if let Ok(bytes) = std::fs::read(p) {
+                if bytes.len() < 1024 {
+                    continue;
+                }
+                fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+                order.push(name.to_owned());
+                tracing::info!(font = %p, family = name, "font installed");
+                break;
+            }
+        }
+    }
+    if !order.contains(&"cjk".to_string()) {
+        tracing::warn!(
+            "no CJK font found; UI falls back to English labels. \
+             Install a font with Han glyphs (PingFang / Microsoft YaHei / Noto Sans CJK)."
+        );
+    }
+
+    // Insert in front so our faces win, keeping egui's built-ins as last resort.
+    for i in (0..order.len()).rev() {
+        let name = order[i].clone();
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let list = fonts.families.entry(family).or_default();
+            list.insert(0, name.clone());
+        }
+    }
+    let has_cjk = order.iter().any(|n| n == "cjk");
+    // A family that starts with the Han face, for runs that mix Chinese and
+    // digits. In `Proportional` the Latin face comes first, so "进行中 1" is set
+    // in two different fonts: the digit lands about a pixel below the Han
+    // baseline, and the space between them takes the Latin face's narrow
+    // advance, so the number ends up glued to the text. One face for the whole
+    // run gives one baseline and consistent spacing.
+    if has_cjk {
+        let mut fam = vec!["cjk".to_string()];
+        for name in fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default() {
+            if name != "cjk" {
+                fam.push(name);
+            }
+        }
+        fonts.families.insert(FontFamily::Name(CJK_UI.into()), fam);
+    }
+    ctx.set_fonts(fonts);
+    has_cjk
+}
+
+fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.panel_fill = p.bg;
+    v.window_fill = p.surface;
+    v.extreme_bg_color = p.track; // progress track + text edit background
+    v.faint_bg_color = p.control;
+    v.override_text_color = Some(p.text);
+    v.hyperlink_color = p.accent;
+    v.selection.bg_fill = p.accent.gamma_multiply(0.28);
+    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+
+    // One corner radius everywhere: 8 for controls, 12 for cards (set per-card).
+    let r = CornerRadius::same(8);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = r;
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+    v.widgets.inactive.weak_bg_fill = p.control;
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.weak_bg_fill = p.control_hover;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    v.widgets.active.weak_bg_fill = p.control_hover;
+    v.widgets.active.bg_stroke = Stroke::NONE;
+    v.widgets.open.weak_bg_fill = p.control;
+    ctx.set_visuals(v);
+
+    ctx.style_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
+        ]
+        .into();
+        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        s.spacing.button_padding = Vec2::new(14.0, 6.0);
+        s.spacing.interact_size.y = 28.0;
+        s.spacing.scroll.bar_width = 6.0;
+        s.spacing.scroll.floating = true;
+    });
+}
+
+pub fn run(work_dir: PathBuf) -> anyhow::Result<()> {
+    let app = App::new(work_dir)?;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("hauler")
+            .with_inner_size([900.0, 620.0])
+            .with_min_inner_size([760.0, 520.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "hauler",
+        options,
+        Box::new(move |cc| Ok(Box::new(DownloadGui::new(app, cc)))),
+    )
+    .map_err(|e| anyhow::anyhow!("GUI error: {}", e))
+}
+
+/// Pick a label without borrowing `self` inside a closure that also mutates it.
+fn l(cjk: bool, cn: &'static str, en: &'static str) -> &'static str {
+    if cjk { cn } else { en }
+}
+
+struct DownloadGui {
+    app: Arc<App>,
+    rt: tokio::runtime::Handle,
+    p: Palette,
+    tasks: Vec<TaskResult>,
+    selected: Option<String>,
+    hover_row: Option<String>,
+    url_input: String,
+    output_input: String,
+    token_input: String,
+    speed_input: String,
+    connections: usize,
+    show_advanced: bool,
+    cjk: bool,
+    status: Arc<Mutex<String>>,
+    busy: Arc<Mutex<bool>>,
+    last_refresh: std::time::Instant,
+    /// Debug-build only: `HAULER_SNAPSHOT=/path.png` draws a few frames, dumps
+    /// the framebuffer and exits. Reading the framebuffer through the renderer
+    /// rather than the window server means documentation screenshots do not
+    /// depend on the display being awake or unlocked.
+    #[cfg(debug_assertions)]
+    snapshot: Option<(PathBuf, u32)>,
+}
+
+impl DownloadGui {
+    fn new(app: App, cc: &eframe::CreationContext<'_>) -> Self {
+        let cjk = install_fonts(&cc.egui_ctx);
+        let dark = system_is_dark();
+        let p = if dark { Palette::dark() } else { Palette::light() };
+        apply_style(&cc.egui_ctx, &p, dark);
+        let gui = Self {
+            app: Arc::new(app),
+            rt: tokio::runtime::Handle::current(),
+            p,
+            tasks: Vec::new(),
+            selected: None,
+            hover_row: None,
+            url_input: String::new(),
+            output_input: String::new(),
+            token_input: String::new(),
+            speed_input: String::new(),
+            connections: 16,
+            show_advanced: false,
+            cjk,
+            status: Arc::new(Mutex::new(String::new())),
+            busy: Arc::new(Mutex::new(false)),
+            last_refresh: std::time::Instant::now() - Duration::from_secs(1),
+            #[cfg(debug_assertions)]
+            snapshot: std::env::var("HAULER_SNAPSHOT").ok().map(|p| (PathBuf::from(p), 0)),
+        };
+        // Debug only: lets the disclosure sections be screenshotted without
+        // synthesising a click on the user's desktop.
+        #[cfg(debug_assertions)]
+        let mut gui = gui;
+        #[cfg(debug_assertions)]
+        if std::env::var("HAULER_SNAPSHOT_ADV").is_ok() {
+            gui.show_advanced = true;
+        }
+        gui
+    }
+
+    fn refresh(&mut self) {
+        // Listing is a local state read (no network), safe to block on.
+        if let Ok(tasks) = self.rt.block_on(self.app.list()) {
+            self.tasks = tasks;
+            // In-progress work floats to the top; finished work settles below.
+            self.tasks.sort_by(|a, b| status_rank(&a.status).cmp(&status_rank(&b.status)));
+            tracing::debug!(
+                tasks = self.tasks.len(),
+                bytes = self.tasks.iter().map(|t| t.downloaded).sum::<u64>(),
+                "gui refresh"
+            );
+        }
+    }
+
+    fn set_status(&self, msg: impl Into<String>) {
+        if let Ok(mut s) = self.status.lock() {
+            *s = msg.into();
+        }
+    }
+
+    fn status_text(&self) -> String {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy.lock().map(|b| *b).unwrap_or(false)
+    }
+
+    fn add_download(&mut self) {
+        let cjk = self.cjk;
+        let url = self.url_input.trim().to_string();
+        let out = self.output_input.trim().to_string();
+
+        if url.is_empty() {
+            self.set_status(l(cjk, "请先粘贴一个链接", "Paste a link first"));
+            return;
+        }
+        // Infer an output name from the URL so the common case needs one field,
+        // not two. The user can still override it under 高级选项.
+        let out = if out.is_empty() { derive_output(&url) } else { out };
+        if out.is_empty() {
+            self.set_status(l(
+                cjk,
+                "无法从链接推断文件名，请展开高级选项填写输出路径",
+                "Cannot infer a file name - expand Advanced and set the output path",
+            ));
+            return;
+        }
+
+        let cap = if self.speed_input.trim().is_empty() {
+            None
+        } else {
+            match parse_speed(self.speed_input.trim()) {
+                Ok(0) => None,
+                Ok(n) => Some(n),
+                Err(e) => {
+                    self.set_status(format!("--max-speed: {}", e));
+                    return;
+                }
+            }
+        };
+        let headers = if self.token_input.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                "Authorization".to_string(),
+                format!("Bearer {}", self.token_input.trim()),
+            )]
+        };
+
+        let conn = self.connections;
+        let app = self.app.clone();
+        let status = self.status.clone();
+        let busy = self.busy.clone();
+        if let Ok(mut b) = busy.lock() {
+            *b = true;
+        }
+        self.set_status(l(cjk, "正在择优镜像…", "Choosing the fastest mirror…"));
+
+        // All network work happens off the UI thread.
+        self.rt.spawn(async move {
+            let msg = match app.submit(&url, &out, Some(conn), None, false, headers, cap, false).await {
+                Ok(r) => {
+                    let id = r.task_id.clone();
+                    let task_app = app.clone();
+                    let pending = status.clone();
+                    let busy2 = busy.clone();
+                    tokio::spawn(async move {
+                        let _ = task_app.start(&id).await;
+                        if let Ok(mut b) = busy2.lock() {
+                            *b = false;
+                        }
+                        if let Ok(mut s) = pending.lock() {
+                            *s = String::new();
+                        }
+                    });
+                    String::new()
+                }
+                Err(e) => {
+                    if let Ok(mut b) = busy.lock() {
+                        *b = false;
+                    }
+                    format!("{}: {}", l(cjk, "提交失败", "Could not start"), e)
+                }
+            };
+            if let Ok(mut s) = status.lock() {
+                *s = msg;
+            }
+        });
+
+        self.url_input.clear();
+        self.output_input.clear();
+        self.token_input.clear();
+    }
+
+    fn action_on_selected(&mut self, action: &str) {
+        let Some(id) = self.selected.clone() else { return };
+        let cjk = self.cjk;
+        let app = self.app.clone();
+        match action {
+            "start" => {
+                let spawn_id = id.clone();
+                self.rt.spawn(async move {
+                    let _ = app.start(&spawn_id).await;
+                });
+                self.set_status("");
+            }
+            // pause/cancel only touch in-memory state - no network, safe to block.
+            "pause" => {
+                let _ = self.rt.block_on(app.pause(&id));
+            }
+            "cancel" => {
+                let _ = self.rt.block_on(app.cancel(&id));
+            }
+            "reveal" => {
+                if let Some(t) = self.tasks.iter().find(|t| t.task_id == id) {
+                    reveal_in_file_manager(&t.path);
+                }
+            }
+            _ => {}
+        }
+        let _ = cjk;
+        self.refresh();
+    }
+
+    fn selected_task(&self) -> Option<&TaskResult> {
+        let id = self.selected.as_deref()?;
+        self.tasks.iter().find(|t| t.task_id == id)
+    }
+}
+
+// ------------------------------------------------------------------ painting
+
+/// Filled accent button - the single primary action in the window.
+fn primary_button(ui: &mut egui::Ui, p: &Palette, text: &str, enabled: bool) -> egui::Response {
+    let fg = if enabled { Color32::WHITE } else { p.tertiary };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(13.5), fg);
+    let size = Vec2::new(galley.size().x + 30.0, 32.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+
+    let fill = if !enabled {
+        p.control
+    } else if resp.is_pointer_button_down_on() {
+        p.accent.gamma_multiply(0.80)
+    } else if resp.hovered() {
+        p.accent.gamma_multiply(0.92)
+    } else {
+        p.accent
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        fg,
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// A text field drawn as an Apple "well": filled, rounded, borderless until it
+/// has focus, when a 2px accent ring appears. egui's own `TextEdit` frame uses
+/// `extreme_bg_color`, which on a white surface is invisible - hence this.
+fn field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    width: f32,
+    hint: &str,
+    password: bool,
+) -> egui::Response {
+    let inner = egui::Frame::NONE
+        .fill(p.field)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let mut te = egui::TextEdit::singleline(buf)
+                .frame(false)
+                .desired_width(width)
+                .hint_text(RichText::new(hint).color(p.tertiary));
+            if password {
+                te = te.password(true);
+            }
+            ui.add(te)
+        });
+    // Focus ring after the fact: the response only exists once the field is laid out.
+    if inner.inner.has_focus() {
+        ui.painter().rect_stroke(
+            inner.response.rect,
+            CornerRadius::same(8),
+            Stroke::new(2.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    inner.inner
+}
+
+/// Disclosure chevron, drawn as two strokes. U+203A came out as a stray comma
+/// with the bundled SF face, and a glyph that is wrong is worse than none.
+fn chevron(ui: &mut egui::Ui, open: bool, color: Color32) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+    let c = rect.center();
+    let r = 3.2;
+    let pts = if open {
+        vec![
+            egui::pos2(c.x - r, c.y - r * 0.5),
+            egui::pos2(c.x, c.y + r * 0.6),
+            egui::pos2(c.x + r, c.y - r * 0.5),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - r * 0.5, c.y - r),
+            egui::pos2(c.x + r * 0.6, c.y),
+            egui::pos2(c.x - r * 0.5, c.y + r),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(1.4_f32, color)));
+    rect
+}
+
+/// One word of the section-header statistic. Han and digits share a family and
+/// a size so the whole run sits on one baseline; spacing between the parts is
+/// explicit pixels rather than a space glyph, which the fallback face renders
+/// about one pixel wide.
+fn stat(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.label(
+        RichText::new(text)
+            .size(11.0)
+            .color(color)
+            .family(FontFamily::Name(CJK_UI.into())),
+    );
+}
+
+/// Right-aligned "进行中 1 · 共 3" built from explicit parts.
+fn stat_row(ui: &mut egui::Ui, p: &Palette, active: usize, total: usize, cjk: bool) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Built right to left: the visual order is the reverse of this.
+        stat(ui, &total.to_string(), p.secondary);
+        ui.add_space(4.0);
+        stat(ui, l(cjk, "共", "of"), p.tertiary);
+        if active > 0 {
+            ui.add_space(9.0);
+            stat(ui, "·", p.tertiary);
+            ui.add_space(9.0);
+            stat(ui, &active.to_string(), p.secondary);
+            ui.add_space(4.0);
+            stat(ui, l(cjk, "进行中", "active"), p.tertiary);
+        }
+    });
+}
+
+/// Sort weight for the task list: live work first, finished work last.
+fn status_rank(status: &TaskStatus) -> u8 {
+    match status {
+        TaskStatus::Active => 0,
+        TaskStatus::Paused => 1,
+        TaskStatus::Pending => 2,
+        TaskStatus::Error => 3,
+        TaskStatus::Complete => 4,
+        TaskStatus::Canceled => 5,
+    }
+}
+
+fn status_color(status: &TaskStatus, p: &Palette) -> Color32 {
+    match status {
+        TaskStatus::Active => p.accent,
+        TaskStatus::Complete => p.green,
+        TaskStatus::Error => p.red,
+        TaskStatus::Paused => p.orange,
+        TaskStatus::Pending | TaskStatus::Canceled => p.secondary,
+    }
+}
+
+fn status_text(status: &TaskStatus, cjk: bool) -> &'static str {
+    match (status, cjk) {
+        (TaskStatus::Pending, true) => "等待中",
+        (TaskStatus::Pending, false) => "Waiting",
+        (TaskStatus::Active, true) => "下载中",
+        (TaskStatus::Active, false) => "Downloading",
+        (TaskStatus::Paused, true) => "已暂停",
+        (TaskStatus::Paused, false) => "Paused",
+        (TaskStatus::Complete, true) => "已完成",
+        (TaskStatus::Complete, false) => "Done",
+        (TaskStatus::Error, true) => "失败",
+        (TaskStatus::Error, false) => "Failed",
+        (TaskStatus::Canceled, true) => "已取消",
+        (TaskStatus::Canceled, false) => "Cancelled",
+    }
+}
+
+impl eframe::App for DownloadGui {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Poll task state 2.5x/s. The repaint request must be issued every frame,
+        // not only on the frames that refresh: if it lives inside the branch, the
+        // very first frame can skip both and egui then idles until the user moves
+        // the mouse - which reads as "the list is empty".
+        if self.last_refresh.elapsed() >= Duration::from_millis(400) {
+            self.refresh();
+            self.last_refresh = std::time::Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_millis(400));
+
+        #[cfg(debug_assertions)]
+        if let Some((path, frame)) = self.snapshot.clone() {
+            self.snapshot = Some((path.clone(), frame + 1));
+            // Let layout settle for a few frames (fonts, first data poll) before
+            // asking the renderer for the framebuffer.
+            if frame == 4 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = shot {
+                let mut raw = Vec::with_capacity(8 + img.pixels.len() * 4);
+                raw.extend_from_slice(&(img.size[0] as u32).to_le_bytes());
+                raw.extend_from_slice(&(img.size[1] as u32).to_le_bytes());
+                for px in &img.pixels {
+                    raw.extend_from_slice(&px.to_array());
+                }
+                let _ = std::fs::write(&path, raw);
+                std::process::exit(0);
+            }
+            ctx.request_repaint();
+        }
+
+        let cjk = self.cjk;
+        // Cloned, not borrowed: the closures below mutate `self`, and holding a
+        // reference into it across them does not compile. Every field is Copy.
+        let p = self.p.clone();
+        let busy = self.is_busy();
+        let active = self.tasks.iter().filter(|t| t.status == TaskStatus::Active).count();
+
+        // ---------------------------------------------------------- toolbar
+        let compose = egui::TopBottomPanel::top("compose")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .inner_margin(Margin::symmetric(24, 18)),
+            )
+            .show(ctx, |ui| {
+                // Title only. The task count belongs to the task list, not to the
+                // window chrome: parked up here it reads as a global app metric.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("hauler").size(19.0).strong().color(p.text));
+                });
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    let w = ui.available_width() - 96.0;
+                    let resp = field(
+                        ui,
+                        &p,
+                        &mut self.url_input,
+                        w,
+                        l(cjk, "粘贴链接，回车开始", "Paste a link, press Enter"),
+                        false,
+                    );
+                    let enter = resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !busy;
+                    ui.add_space(4.0);
+                    let label = if busy {
+                        l(cjk, "准备中…", "Starting…")
+                    } else {
+                        l(cjk, "添加", "Add")
+                    };
+                    if primary_button(ui, &p, label, !busy).clicked() || enter {
+                        self.add_download();
+                    }
+                });
+
+                ui.add_space(10.0);
+                // One disclosure hides three secondary fields. Collapsed is the
+                // default so the first screen asks for exactly one decision.
+                let t = ui
+                    .horizontal(|ui| {
+                        let r = chevron(ui, self.show_advanced, p.secondary);
+                        let lab = ui.add(
+                            egui::Label::new(
+                                RichText::new(l(cjk, "高级选项", "Advanced"))
+                                    .size(12.0)
+                                    .color(p.secondary),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        lab.rect.union(r)
+                    })
+                    .inner;
+                let t = ui.interact(t, egui::Id::new("adv-toggle"), Sense::click());
+                if t.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if t.clicked() {
+                    self.show_advanced = !self.show_advanced;
+                }
+                if self.show_advanced {
+                    ui.add_space(10.0);
+                    egui::Grid::new("adv")
+                        .num_columns(2)
+                        .spacing(Vec2::new(16.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(l(cjk, "输出路径", "Save as")).size(12.0).color(p.secondary));
+                            field(
+                                ui,
+                                &p,
+                                &mut self.output_input,
+                                ui.available_width() - 20.0,
+                                l(cjk, "留空则按链接自动命名", "auto from the URL"),
+                                false,
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new(l(cjk, "连接数", "Connections")).size(12.0).color(p.secondary));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().slider_width = 200.0;
+                                ui.add(egui::Slider::new(&mut self.connections, 1..=64));
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new(l(cjk, "限速", "Rate limit")).size(12.0).color(p.secondary));
+                            ui.horizontal(|ui| {
+                                field(ui, &p, &mut self.speed_input, 46.0, "0", false);
+                                ui.label(
+                                    RichText::new(l(cjk, "留空或 0 = 不限速，如 5M", "empty or 0 = unlimited, e.g. 5M"))
+                                        .size(11.5)
+                                        .color(p.tertiary),
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Token").size(12.0).color(p.secondary));
+                            field(
+                                ui,
+                                &p,
+                                &mut self.token_input,
+                                ui.available_width() - 20.0,
+                                l(cjk, "可选：私有仓库", "optional: private repos"),
+                                true,
+                            );
+                            ui.end_row();
+                        });
+                }
+            });
+        // Hairline instead of a bordered box: space separates, a 1px line confirms.
+        let hair = egui::LayerId::new(egui::Order::Middle, egui::Id::new("hairlines"));
+        ctx.layer_painter(hair).hline(
+            compose.response.rect.x_range(),
+            compose.response.rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, p.separator),
+        );
+
+        // ------------------------------------------------------- status bar
+        let actions = egui::TopBottomPanel::bottom("actions")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .inner_margin(Margin::symmetric(24, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let msg = self.status_text();
+                    let hint = if msg.is_empty() {
+                        if self.selected.is_some() {
+                            String::new()
+                        } else {
+                            l(cjk, "选择一个任务后可操作", "Select a task to act on it").to_string()
+                        }
+                    } else {
+                        msg
+                    };
+                    ui.label(RichText::new(hint).size(11.5).color(p.secondary));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let sel = self.selected_task().cloned();
+                        // Only the actions that apply to the selected task. A row of
+                        // three greyed-out buttons is noise, not an affordance.
+                        let Some(t) = sel else { return };
+                        let st = t.status.clone();
+                        if st == TaskStatus::Complete {
+                            if ui.button(l(cjk, "在文件夹中显示", "Reveal")).clicked() {
+                                self.action_on_selected("reveal");
+                            }
+                        }
+                        if matches!(st, TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending) {
+                            if ui.button(l(cjk, "取消", "Cancel")).clicked() {
+                                self.action_on_selected("cancel");
+                            }
+                        }
+                        if st == TaskStatus::Active {
+                            if ui.button(l(cjk, "暂停", "Pause")).clicked() {
+                                self.action_on_selected("pause");
+                            }
+                        }
+                        if matches!(
+                            st,
+                            TaskStatus::Paused | TaskStatus::Pending | TaskStatus::Error | TaskStatus::Canceled
+                        ) && ui.button(l(cjk, "继续", "Resume")).clicked()
+                        {
+                            self.action_on_selected("start");
+                        }
+                    });
+                });
+            });
+        ctx.layer_painter(hair).hline(
+            actions.response.rect.x_range(),
+            actions.response.rect.top() + 0.5,
+            Stroke::new(1.0_f32, p.separator),
+        );
+
+        // ------------------------------------------------------ task cards
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(p.bg))
+            .show(ctx, |ui| {
+                if self.tasks.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(90.0);
+                        ui.label(
+                            RichText::new(l(cjk, "还没有下载任务", "No downloads yet"))
+                                .size(15.0)
+                                .color(p.secondary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(l(
+                                cjk,
+                                "把链接粘到上方，回车即可开始",
+                                "Paste a link above and press Enter",
+                            ))
+                            .size(12.0)
+                            .color(p.tertiary),
+                        );
+                    });
+                    return;
+                }
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        // Section header and count share one row, laid out on the
+                        // same optical column as the cards (20 px inset each side)
+                        // instead of floating in the window chrome. Both sides are
+                        // 11 px, so the label and the numbers sit on one baseline.
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            let w = ui.available_width() - 20.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(w);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(l(cjk, "任务", "TASKS"))
+                                            .size(11.0)
+                                            .color(p.tertiary)
+                                            .family(FontFamily::Name(CJK_UI.into())),
+                                    );
+                                    stat_row(ui, &p, active, self.tasks.len(), cjk);
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        let mut new_hover: Option<String> = None;
+                        let mut clicked: Option<String> = None;
+
+                        for t in &self.tasks {
+                            let selected = self.selected.as_deref() == Some(t.task_id.as_str());
+                            let hovered = self.hover_row.as_deref() == Some(t.task_id.as_str());
+                            let card = if selected {
+                                p.accent.gamma_multiply(0.10)
+                            } else if hovered {
+                                p.surface.gamma_multiply(0.97)
+                            } else {
+                                p.surface
+                            };
+
+                            // The card body is a vertical stack, so it needs a
+                            // top-down child. `allocate_ui` with a zero height -
+                            // or a bare Frame::show inside a horizontal ui -
+                            // clips everything after the first row: the progress
+                            // bar then collapses to a single dot.
+                            let mut card_rect = egui::Rect::NOTHING;
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                let width = ui.available_width() - 20.0;
+                                ui.vertical(|ui| {
+                                    ui.set_width(width);
+                                    let frame = egui::Frame::NONE
+                                        .fill(card)
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(Margin::symmetric(16, 13))
+                                        .show(ui, |ui| {
+                                            ui.set_width(width - 32.0);
+                                            task_card_body(ui, t, &p, cjk);
+                                        });
+                                    card_rect = frame.response.rect;
+                                });
+                            });
+                            {
+                                let id = ui.make_persistent_id(("task", &t.task_id));
+                                let resp = ui.interact(card_rect, id, Sense::click());
+                                let hovered = resp.hovered();
+                                let was_clicked = resp.clicked();
+                                if hovered {
+                                    new_hover = Some(t.task_id.clone());
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    // Documentation snapshots must not depend on
+                                    // where the pointer happened to be parked.
+                                    #[cfg(debug_assertions)]
+                                    let tooltips_off = self.snapshot.is_some();
+                                    #[cfg(not(debug_assertions))]
+                                    let tooltips_off = false;
+                                    let (tid, tpath) = (t.task_id.clone(), t.path.clone());
+                                    if !tooltips_off {
+                                        resp.on_hover_ui(|ui| {
+                                            ui.label(RichText::new(tid).size(11.5).monospace());
+                                            ui.label(
+                                                RichText::new(tpath).size(11.5).color(p.secondary),
+                                            );
+                                        });
+                                    }
+                                }
+                                if was_clicked {
+                                    clicked = Some(t.task_id.clone());
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
+
+                        self.hover_row = new_hover;
+                        if let Some(id) = clicked {
+                            self.selected = Some(id);
+                        }
+                        ui.add_space(8.0);
+                    });
+            });
+    }
+}
+
+/// One task row: name + state, a thin bar while it is in motion, then a single
+/// metrics line. Anything that is not actionable is left out or tooltipped.
+///
+/// A finished task deliberately has **no bar**: `egui::ProgressBar` at 100% is a
+/// full-width saturated rule, and four of them drown out the one card that is
+/// still moving. Progress belongs only where progress exists; a finished task is
+/// summarised by its size and its verification result.
+fn task_card_body(ui: &mut egui::Ui, t: &TaskResult, p: &Palette, cjk: bool) {
+    let total = t.total_len.unwrap_or(0);
+    let progress = if total > 0 {
+        (t.downloaded as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let done = t.status == TaskStatus::Complete;
+
+    ui.horizontal(|ui| {
+        // Status dot instead of an icon font: no glyph dependency.
+        let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.5, status_color(&t.status, p));
+
+        let name = file_name(&t.path);
+        ui.add(
+            egui::Label::new(RichText::new(name).size(13.5).color(p.text))
+                .truncate(),
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(status_text(&t.status, cjk))
+                    .size(11.5)
+                    .color(status_color(&t.status, p)),
+            );
+            // 100% next to "已完成" says the same thing twice.
+            if !done && total > 0 {
+                ui.label(
+                    RichText::new(format!("{:.0}%", progress * 100.0))
+                        .size(11.5)
+                        .color(p.secondary),
+                );
+            }
+        });
+    });
+
+    if !done {
+        ui.add_space(7.0);
+        let fill = if t.status == TaskStatus::Error { p.track } else { p.accent };
+        progress_bar(ui, progress, fill, p);
+    }
+
+    // One metrics line, ordered by what a person checks next.
+    let mut parts: Vec<String> = Vec::new();
+    match t.status {
+        TaskStatus::Error => {
+            let e = t.error.clone().unwrap_or_else(|| l(cjk, "未知错误", "unknown error").to_string());
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(e).size(11.5).color(p.red)).truncate());
+            return;
+        }
+        TaskStatus::Complete => {
+            parts.push(human_size(t.downloaded));
+            if t.sha256_verified == Some(true) {
+                parts.push(l(cjk, "校验通过", "verified").to_string());
+            } else if t.integrity == "unverified" {
+                parts.push(l(cjk, "完整性未验证", "not verified").to_string());
+            }
+        }
+        _ => {
+            if total > 0 {
+                parts.push(format!("{} / {}", human_size(t.downloaded), human_size(total)));
+            } else if t.downloaded > 0 {
+                parts.push(human_size(t.downloaded));
+            }
+            if t.status == TaskStatus::Active {
+                if let Some(bps) = t.speed_bps.filter(|&b| b > 0) {
+                    parts.push(format!("{}/s", human_size(bps)));
+                }
+                if let Some(eta) = t.eta_secs.filter(|&e| e > 0) {
+                    parts.push(format!("{} {}", l(cjk, "剩余", "ETA"), human_eta(eta)));
+                }
+            }
+        }
+    }
+    if !parts.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(parts.join("  ·  ")).size(11.5).color(p.secondary));
+    }
+}
+
+/// Hand-drawn 5 px bar. `egui::ProgressBar` takes its trough colour from
+/// `visuals.extreme_bg_color`, which came out identical to the card and left a
+/// bare blue stub floating on white - it read as a stray dash, not as a bar.
+fn progress_bar(ui: &mut egui::Ui, frac: f32, fill: Color32, p: &Palette) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
+    let r = CornerRadius::same(3);
+    ui.painter().rect_filled(rect, r, p.track);
+    if frac > 0.0 {
+        // A minimum stub keeps 0.4% from rendering as nothing at all.
+        let fw = (w * frac).max(7.0).min(w);
+        let f = egui::Rect::from_min_size(rect.min, Vec2::new(fw, rect.height()));
+        ui.painter().rect_filled(f, r, fill);
+    }
+}
+
+// -------------------------------------------------------------------- helpers
+
+/// Derive a file name from a URL so the common case needs one field only.
+fn derive_output(url: &str) -> String {
+    if url.starts_with("magnet:") {
+        return String::new(); // torrents need a directory, ask for it explicitly
+    }
+    let no_query = url.split(['?', '#']).next().unwrap_or(url);
+    let last = no_query.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
+    let name = last.trim();
+    if name.is_empty() || name == "." {
+        String::new()
+    } else {
+        name.to_string()
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    let mut n = bytes as f64;
+    let mut i = 0;
+    while n >= 1024.0 && i < UNITS.len() - 1 {
+        n /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", bytes, UNITS[0])
+    } else {
+        format!("{:.1} {}", n, UNITS[i])
+    }
+}
+
+/// Clock-style ETA reads faster than "537 秒".
+fn human_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn reveal_in_file_manager(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").args(["-R", path]).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path))
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = Path::new(path).parent().unwrap_or(Path::new("."));
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
