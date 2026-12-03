@@ -7,6 +7,7 @@
 # `hauler install` so every AI agent on the machine can call it.
 #
 # Environment overrides:
+#   $env:HAULER_VARIANT=full  full build: adds the GUI (`hauler gui`) and magnet links
 #   $env:HAULER_VERSION       pin a release, e.g. v0.2.0 (default: latest)
 #   $env:HAULER_BIN_DIR       install directory
 #   $env:HAULER_NO_INSTALL=1  download only, do not touch any agent config
@@ -16,7 +17,14 @@ $ErrorActionPreference = 'Stop'
 $Repo    = 'rmbg58/hauler'
 $Version = if ($env:HAULER_VERSION) { $env:HAULER_VERSION } else { 'latest' }
 $BinDir  = if ($env:HAULER_BIN_DIR) { $env:HAULER_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'hauler\bin' }
-$Asset   = 'hauler-windows-x86_64.exe'
+$Variant = if ($env:HAULER_VARIANT) { $env:HAULER_VARIANT } else { 'agent' }
+switch ($Variant) {
+    'agent'   { $Suffix = '' }
+    'default' { $Suffix = '' }
+    'full'    { $Suffix = '-full' }
+    default   { throw "HAULER_VARIANT must be 'agent' or 'full', got '$Variant'" }
+}
+$Asset   = "hauler-windows-x86_64$Suffix.exe"
 
 if ($Version -eq 'latest') {
     $Base = "https://github.com/$Repo/releases/latest/download"
@@ -27,6 +35,7 @@ if ($Version -eq 'latest') {
 Write-Host "hauler installer`n"
 Write-Host "  platform  windows/$($env:PROCESSOR_ARCHITECTURE)"
 Write-Host "  asset     $Asset ($Version)"
+Write-Host "  variant   $Variant"
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("hauler-" + [System.Guid]::NewGuid())
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null

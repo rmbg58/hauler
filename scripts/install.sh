@@ -8,6 +8,7 @@
 # agent on the machine can call it. Re-running upgrades in place.
 #
 # Environment overrides:
+#   HAULER_VARIANT=full       full build: adds the GUI (`hauler gui`) and magnet links
 #   HAULER_VERSION=v0.2.0     pin a release (default: latest)
 #   HAULER_BIN_DIR=...        where the binary lands (default: ~/.local/bin)
 #   HAULER_DOWNLOAD_DIR=...   where agents save downloads (default: ~/Downloads/hauler)
@@ -17,6 +18,13 @@ set -euo pipefail
 REPO="rmbg58/hauler"
 VERSION="${HAULER_VERSION:-latest}"
 BIN_DIR="${HAULER_BIN_DIR:-$HOME/.local/bin}"
+VARIANT="${HAULER_VARIANT:-agent}"
+
+case "$VARIANT" in
+  agent|default) SUFFIX="" ;;
+  full) SUFFIX="-full" ;;
+  *) printf 'hauler: HAULER_VARIANT must be "agent" or "full", got "%s"\n' "$VARIANT" >&2; exit 1 ;;
+esac
 
 die() { printf 'hauler: %s\n' "$*" >&2; exit 1; }
 note() { printf '  %s\n' "$*"; }
@@ -32,14 +40,14 @@ arch=$(uname -m)
 case "$os" in
   Darwin)
     case "$arch" in
-      arm64|aarch64) asset="hauler-macos-arm64" ;;
-      x86_64)        asset="hauler-macos-x86_64" ;;
+      arm64|aarch64) asset="hauler-macos-arm64$SUFFIX" ;;
+      x86_64)        asset="hauler-macos-x86_64$SUFFIX" ;;
       *) die "unsupported macOS architecture: $arch (build from source: cargo build --release)" ;;
     esac
     ;;
   Linux)
     case "$arch" in
-      x86_64|amd64) asset="hauler-linux-x86_64" ;;
+      x86_64|amd64) asset="hauler-linux-x86_64$SUFFIX" ;;
       *) die "no prebuilt binary for Linux/$arch - build from source: cargo build --release" ;;
     esac
     # The gnu build is the default; musl is only better on a glibc-old distro,
@@ -71,6 +79,7 @@ fi
 printf 'hauler installer\n\n'
 note "platform  $os/$arch"
 note "asset     $asset ($VERSION)"
+note "variant   $VARIANT"
 
 fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset
 If this is the first release, the tag may not have finished building yet."

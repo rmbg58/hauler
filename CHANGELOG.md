@@ -2,6 +2,18 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.2.1 — 2026-12-03
+
+预编译产物分两个版本，源码不变，只改编译时打开的 feature。
+
+**新增**
+
+- Release 同时提供**默认版**与 **`-full` 完整版**：完整版额外含 `hauler gui`（egui/wgpu）
+  与 `magnet:` / `.torrent` 支持，共八个平台产物（Linux musl 不提供完整版）。
+- 安装脚本支持 `HAULER_VARIANT=full`（Windows 为 `$env:HAULER_VARIANT='full'`）选择完整版，
+  SHA-256 校验与 agent 注册流程完全一致。
+- CI 为完整版增加 Linux 图形库构建依赖（xkbcommon / wayland），并给构建任务加 40 分钟超时。
+
 ## 0.2.0 — 2026-12-03
 
 一键接入与可靠性加固。

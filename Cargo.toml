@@ -1,6 +1,6 @@
 [package]
 name = "hauler"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Agent-native high-performance downloader: pure Rust, MCP stdio + CLI, multi-connection Range download with mirror routing"
 license = "MIT"

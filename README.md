@@ -5,7 +5,7 @@
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#安装)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
-[![binary](https://img.shields.io/badge/binary-4.4%20MB-brightgreen.svg)](#三种构建形态)
+[![binary](https://img.shields.io/badge/binary-4.4%20MB%20%2F%20full%2013%20MB-brightgreen.svg)](#三种构建形态)
 
 绝大多数下载工具假设用户是坐在电脑前的人：输出给人看、路径是相对的、失败靠人重试。
 hauler 反过来假设调用方是 **AI agent**：stdout 只有 JSON，路径一律绝对，成功与否由证据决定而不是由文件存在决定。
@@ -67,6 +67,16 @@ irm https://raw.githubusercontent.com/rmbg58/hauler/main/scripts/install.ps1 | i
 脚本做三件事：从 GitHub Release 下载对应平台的二进制，用随发布一起提供的 SHA-256 校验它，然后执行
 `hauler install` —— 把 hauler 注册到这台机器上**已经存在**的每一个 agent。
 
+要**完整版**（额外带图形界面 `hauler gui` 与磁力/BitTorrent 支持）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rmbg58/hauler/main/scripts/install.sh | HAULER_VARIANT=full bash
+```
+
+```powershell
+$env:HAULER_VARIANT='full'; irm https://raw.githubusercontent.com/rmbg58/hauler/main/scripts/install.ps1 | iex
+```
+
 ### 安装器做了什么
 
 `hauler install` 只写它确认存在的客户端，不会为一个没装的软件创建配置。每次写入前在同目录留一份 `.bak`，
@@ -95,15 +105,22 @@ hauler install --uninstall   # 从哪里加的就从哪里删掉
 
 不想跑脚本，从 [Releases](https://github.com/rmbg58/hauler/releases) 直接取：
 
-| 平台 | 文件 |
-|---|---|
-| macOS Apple Silicon | `hauler-macos-arm64` |
-| macOS Intel | `hauler-macos-x86_64` |
-| Linux x86_64 (glibc) | `hauler-linux-x86_64` |
-| Linux x86_64 (静态 musl) | `hauler-linux-x86_64-musl` |
-| Windows x86_64 | `hauler-windows-x86_64.exe` |
+每个平台出两个版本，源码完全相同，只是编译时打开的 feature 不同：
 
-每个产物旁边都有 `.sha256`。预编译版本不含 GUI 与 BitTorrent，需要时从[源码构建](#三种构建形态)。
+| 平台 | `-` 默认版（4.4 MB，给 agent 用） | `-full` 完整版（~13 MB） |
+|---|---|---|
+| macOS Apple Silicon | `hauler-macos-arm64` | `hauler-macos-arm64-full` |
+| macOS Intel | `hauler-macos-x86_64` | `hauler-macos-x86_64-full` |
+| Linux x86_64 (glibc) | `hauler-linux-x86_64` | `hauler-linux-x86_64-full` |
+| Linux x86_64 (静态 musl) | `hauler-linux-x86_64-musl` | —（静态 GUI 不提供） |
+| Windows x86_64 | `hauler-windows-x86_64.exe` | `hauler-windows-x86_64-full.exe` |
+
+| 版本 | 内容 | 适合谁 |
+|---|---|---|
+| 默认版 | MCP + CLI + `repo`，HTTP 内核 | AI agent、服务器、CI —— 不需要图形库，单文件 4.4 MB |
+| 完整版 | 额外含 `hauler gui`（egui/wgpu）与 `magnet:` / `.torrent` | 想自己盯着任务、或要下种子的桌面用户 |
+
+每个产物旁边都有 `.sha256`，安装脚本会自动校验。
 
 ---
 
@@ -353,13 +370,15 @@ zip 在结构上给不了的三个能力：
 
 ## 图形界面（可选）
 
-预编译版本不含 GUI，需要自行构建：
+图形界面只随 `-full` 版本提供（上面表格里的 `hauler-*-full`），也可以用
+`cargo build --release --features gui` 自行构建。启动：
 
 ```bash
-cargo build --release --features gui
 hauler gui                    # 跟随系统明暗外观
 HAULER_THEME=dark hauler gui
 ```
+
+默认版里没有 `gui` 子命令，跑会提示未知命令 —— 这是有意的：agent 场景不该为 eframe/wgpu 付出体积与编译时间。
 
 ![hauler GUI](docs-gui.png)
 

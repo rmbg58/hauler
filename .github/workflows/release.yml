@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.artifact }}
     runs-on: ${{ matrix.os }}
     # A hung runner should fail the release, not sit there for the default 6 hours.
     timeout-minutes: 40
@@ -19,6 +19,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # --- default build: MCP + CLI + repo. No GUI, no BitTorrent (4.4 MB) ---
+          # This is what an agent needs; it is also what the one-line installer
+          # fetches unless the user asks for the full build.
           - target: aarch64-apple-darwin
             os: macos-latest
             artifact: hauler-macos-arm64
@@ -36,6 +39,27 @@ jobs:
             os: windows-latest
             artifact: hauler-windows-x86_64.exe
 
+          # --- full build: + egui GUI (wgpu) + BitTorrent (~13 MB) ---
+          # Same source, same protocol; only the optional features differ. No musl
+          # variant: a static GUI needs a display stack that musl images do not ship.
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            artifact: hauler-macos-arm64-full
+            features: --features full
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            artifact: hauler-macos-x86_64-full
+            features: --features full
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            artifact: hauler-linux-x86_64-full
+            features: --features full
+            gui_deps: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            artifact: hauler-windows-x86_64-full.exe
+            features: --features full
+
     steps:
       - uses: actions/checkout@v4
 
@@ -43,6 +67,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      # winit links against xkbcommon/wayland on Linux; a headless runner has neither.
+      - name: Install GUI build deps
+        if: matrix.gui_deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
 
       # musl needs a static libc. rustls keeps us OpenSSL-free, so this is clean.
       - name: Install musl tools
@@ -53,7 +84,7 @@ jobs:
 
       - name: Build (native / cross)
         if: ${{ !matrix.musl }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
         env:
           CARGO_TERM_COLOR: always
           # Runners occasionally drop a crate download; retry instead of failing a release.
@@ -68,7 +99,7 @@ jobs:
       # Never publish binaries from a tag whose tests do not pass. The engine
       # tests spin up their own TCP servers, so this needs no network access.
       - name: Test
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.artifact == 'hauler-linux-x86_64'
         run: cargo test --release
         env:
           CARGO_TERM_COLOR: always
