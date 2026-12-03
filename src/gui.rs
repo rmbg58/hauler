@@ -26,6 +26,7 @@ use crate::app::App;
 use crate::model::{TaskKind, TaskResult, TaskStatus};
 use crate::naming::derive_submission_output;
 use crate::ratelimit::parse_speed;
+use crate::settings::{Settings, Theme};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
     Stroke, TextStyle, Vec2,
@@ -266,7 +267,7 @@ fn window_icon() -> egui::IconData {
 }
 
 pub fn run(work_dir: PathBuf) -> anyhow::Result<()> {
-    let app = App::new(work_dir)?;
+    let app = App::new(work_dir.clone())?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("hauler")
@@ -278,7 +279,7 @@ pub fn run(work_dir: PathBuf) -> anyhow::Result<()> {
     eframe::run_native(
         "hauler",
         options,
-        Box::new(move |cc| Ok(Box::new(DownloadGui::new(app, cc)))),
+        Box::new(move |cc| Ok(Box::new(DownloadGui::new(app, cc, work_dir)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {}", e))
 }
@@ -306,6 +307,11 @@ enum RemoveDialog {
 struct DownloadGui {
     app: Arc<App>,
     rt: tokio::runtime::Handle,
+    work_dir: PathBuf,
+    settings: Settings,
+    /// Unsaved copy edited in the settings sheet; `None` means the sheet is shut.
+    settings_draft: Option<Settings>,
+    settings_error: Option<String>,
     p: Palette,
     tasks: Vec<TaskResult>,
     selected: Option<String>,
@@ -338,14 +344,23 @@ struct DownloadGui {
 }
 
 impl DownloadGui {
-    fn new(app: App, cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(app: App, cc: &eframe::CreationContext<'_>, work_dir: PathBuf) -> Self {
         let cjk = install_fonts(&cc.egui_ctx);
-        let dark = system_is_dark();
+        let settings = crate::settings::load(&work_dir);
+        let dark = match settings.theme {
+            Theme::System => system_is_dark(),
+            Theme::Light => false,
+            Theme::Dark => true,
+        };
         let p = if dark { Palette::dark() } else { Palette::light() };
         apply_style(&cc.egui_ctx, &p, dark);
         let gui = Self {
             app: Arc::new(app),
             rt: tokio::runtime::Handle::current(),
+            work_dir,
+            settings: settings.clone(),
+            settings_draft: None,
+            settings_error: None,
             p,
             tasks: Vec::new(),
             selected: None,
@@ -353,8 +368,8 @@ impl DownloadGui {
             url_input: String::new(),
             output_input: String::new(),
             token_input: String::new(),
-            speed_input: String::new(),
-            connections: 16,
+            speed_input: settings.max_speed.clone(),
+            connections: settings.connections,
             show_advanced: false,
             cjk,
             status: Arc::new(Mutex::new(String::new())),
@@ -712,6 +727,137 @@ impl DownloadGui {
         }
     }
 
+    /// Preferences sheet. Edited in a draft so Cancel and Esc change nothing,
+    /// including the palette: swapping themes mid-edit looks broken.
+    fn draw_settings(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.settings_draft.clone() else { return };
+        let p = self.p.clone();
+        let cjk = self.cjk;
+        let effective = crate::settings::effective_download_dir(&self.work_dir);
+        let mut save = false;
+        let mut cancel = false;
+
+        egui::Modal::new(egui::Id::new("hauler-settings")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(
+                RichText::new(l(cjk, "设置", "Settings"))
+                    .size(16.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(12.0);
+
+            ui.label(RichText::new(l(cjk, "默认下载目录", "Default download folder")).size(12.5).color(p.text));
+            ui.add_space(4.0);
+            field(
+                ui,
+                &p,
+                &mut draft.download_dir,
+                ui.available_width() - 24.0,
+                l(cjk, "留空则使用状态目录（下方路径）", "empty = state directory (path below)"),
+                false,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}: {}",
+                    l(cjk, "当前生效", "effective"),
+                    effective.display()
+                ))
+                .size(11.5)
+                .color(p.tertiary),
+            );
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l(cjk, "默认连接数", "Default connections")).size(12.5).color(p.text));
+                ui.add(egui::DragValue::new(&mut draft.connections).range(1..=64));
+            });
+            ui.add_space(10.0);
+
+            ui.label(RichText::new(l(cjk, "默认限速", "Default speed cap")).size(12.5).color(p.text));
+            ui.add_space(4.0);
+            field(
+                ui,
+                &p,
+                &mut draft.max_speed,
+                ui.available_width() - 24.0,
+                l(cjk, "例如 5M，留空不限速", "e.g. 5M; empty = unlimited"),
+                false,
+            );
+            ui.add_space(10.0);
+
+            ui.label(RichText::new(l(cjk, "外观", "Appearance")).size(12.5).color(p.text));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut draft.theme, Theme::System, l(cjk, "跟随系统", "System"));
+                ui.radio_value(&mut draft.theme, Theme::Light, l(cjk, "浅色", "Light"));
+                ui.radio_value(&mut draft.theme, Theme::Dark, l(cjk, "深色", "Dark"));
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(l(
+                    cjk,
+                    "不保存 GitHub token：凭据只在本次提交中使用，不会写入配置文件。",
+                    "No GitHub token is stored: credentials are used for this submission only, never written to config.",
+                ))
+                .size(11.5)
+                .color(p.tertiary),
+            );
+
+            if let Some(e) = &self.settings_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e).size(11.5).color(p.red));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(l(cjk, "取消", "Cancel")).clicked() {
+                    cancel = true;
+                }
+                if primary_button(ui, &p, l(cjk, "保存", "Save"), true).clicked() {
+                    save = true;
+                }
+            });
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.settings_draft = None;
+            self.settings_error = None;
+            return;
+        }
+        if save {
+            let draft = draft.sanitized();
+            if !draft.max_speed.is_empty() {
+                if let Err(e) = parse_speed(&draft.max_speed) {
+                    self.settings_error = Some(format!("{}: {}", l(cjk, "限速格式错误", "bad speed cap"), e));
+                    self.settings_draft = Some(draft);
+                    return;
+                }
+            }
+            if let Err(e) = crate::settings::save(&self.work_dir, &draft) {
+                self.settings_error = Some(e.to_string());
+                self.settings_draft = Some(draft);
+                return;
+            }
+            let dark = match draft.theme {
+                Theme::System => system_is_dark(),
+                Theme::Light => false,
+                Theme::Dark => true,
+            };
+            let palette = if dark { Palette::dark() } else { Palette::light() };
+            apply_style(ctx, &palette, dark);
+            self.p = palette;
+            self.connections = draft.connections;
+            self.speed_input = draft.max_speed.clone();
+            self.settings = draft;
+            self.settings_draft = None;
+            self.settings_error = None;
+            self.set_status(l(cjk, "设置已保存", "Settings saved"));
+        }
+    }
+
     fn action_on_selected(&mut self, action: &str) {
         let Some(id) = self.selected.clone() else { return };
         let cjk = self.cjk;
@@ -1000,6 +1146,12 @@ impl eframe::App for DownloadGui {
                 // window chrome: parked up here it reads as a global app metric.
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("hauler").size(19.0).strong().color(p.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(l(cjk, "设置", "Settings")).clicked() {
+                            self.settings_draft = Some(self.settings.clone());
+                            self.settings_error = None;
+                        }
+                    });
                 });
                 ui.add_space(14.0);
 
@@ -1134,11 +1286,6 @@ impl eframe::App for DownloadGui {
                         // three greyed-out buttons is noise, not an affordance.
                         let Some(t) = sel else { return };
                         let st = t.status.clone();
-                        if st == TaskStatus::Complete {
-                            if ui.button(l(cjk, "在文件夹中显示", "Reveal")).clicked() {
-                                self.action_on_selected("reveal");
-                            }
-                        }
                         // Records are removable only once they are terminal: a
                         // running transfer lives in memory elsewhere and would
                         // keep writing to a path nothing tracks any more.
@@ -1272,6 +1419,7 @@ impl eframe::App for DownloadGui {
                             // clips everything after the first row: the progress
                             // bar then collapses to a single dot.
                             let mut card_rect = egui::Rect::NOTHING;
+                            let mut reveal = false;
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
                                 let width = ui.available_width() - 20.0;
@@ -1283,7 +1431,13 @@ impl eframe::App for DownloadGui {
                                         .inner_margin(Margin::symmetric(16, 13))
                                         .show(ui, |ui| {
                                             ui.set_width(width - 32.0);
-                                            task_card_body(ui, t, &p, cjk, self.speed_memo.get(&t.task_id));
+                                            reveal = task_card_body(
+                                                ui,
+                                                t,
+                                                &p,
+                                                cjk,
+                                                self.speed_memo.get(&t.task_id),
+                                            );
                                         });
                                     card_rect = frame.response.rect;
                                 });
@@ -1316,6 +1470,9 @@ impl eframe::App for DownloadGui {
                                     clicked = Some(t.task_id.clone());
                                 }
                             }
+                            if reveal {
+                                reveal_in_file_manager(&t.path);
+                            }
                             ui.add_space(8.0);
                         }
 
@@ -1328,6 +1485,7 @@ impl eframe::App for DownloadGui {
             });
 
         self.draw_remove_dialog(ctx);
+        self.draw_settings(ctx);
     }
 }
 
@@ -1358,7 +1516,8 @@ fn task_card_body(
     p: &Palette,
     cjk: bool,
     sticky: Option<&StickySpeed>,
-) {
+) -> bool {
+    let mut reveal = false;
     let total = t.total_len.unwrap_or(0);
     let progress = if total > 0 {
         (t.downloaded as f32 / total as f32).clamp(0.0, 1.0)
@@ -1379,6 +1538,20 @@ fn task_card_body(
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Rightmost in a right-to-left row: the folder action belongs to
+            // THIS record, not behind a selection + bottom-toolbar round trip.
+            if done
+                && ui
+                    .small_button(l(cjk, "打开", "Open"))
+                    .on_hover_text(l(
+                        cjk,
+                        "在文件夹中显示已下载的内容",
+                        "Show the downloaded content in Finder",
+                    ))
+                    .clicked()
+            {
+                reveal = true;
+            }
             ui.label(
                 RichText::new(status_text(&t.status, cjk))
                     .size(11.5)
@@ -1424,7 +1597,7 @@ fn task_card_body(
             let e = t.error.clone().unwrap_or_else(|| l(cjk, "未知错误", "unknown error").to_string());
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(e).size(11.5).color(p.red)).truncate());
-            return;
+            return reveal;
         }
         TaskStatus::Complete => {
             parts.push(human_size(t.downloaded));
@@ -1481,6 +1654,7 @@ fn task_card_body(
         ui.add_space(6.0);
         ui.label(RichText::new(parts.join("  ·  ")).size(11.5).color(p.secondary));
     }
+    reveal
 }
 
 /// Hand-drawn 5 px bar. `egui::ProgressBar` takes its trough colour from

@@ -483,7 +483,7 @@ impl Engine {
         // bare `main` became `/main` and failed with "Read-only file system"; an
         // MCP server has no meaningful cwd at all, so the work dir is the only
         // base that means the same thing in every entry point.
-        let output = resolve_output(&self.work_dir, output);
+        let output = resolve_output(&crate::settings::effective_download_dir(&self.work_dir), output);
         let output = output.as_str();
 
         let id = Self::task_id(url, output, &headers);
@@ -1435,11 +1435,12 @@ impl Engine {
     }
 }
 
-/// Base a relative output path on the work directory.
+/// Base a relative output path on the configured download directory.
 ///
-/// Absolute paths pass through untouched; anything else is joined to `work_dir`
-/// rather than the process cwd, which is `/` for an app launched from Finder and
-/// undefined for an MCP server.
+/// Absolute paths pass through untouched; anything else is joined to the
+/// download dir from `settings.json` (the state dir by default), never to the
+/// process cwd, which is `/` for an app launched from Finder and undefined for
+/// an MCP server.
 pub(crate) fn resolve_output(work_dir: &Path, output: &str) -> String {
     if Path::new(output).is_absolute() {
         output.to_string()
@@ -1626,6 +1627,28 @@ mod tests {
 
         engine.start(&m.task_id).await.unwrap();
         assert!(dir.join("f.bin").exists(), "the bytes must land in the work dir");
+    }
+
+    /// The GUI's "default download folder" setting must move relative outputs,
+    /// while absolute `--output` paths keep winning.
+    #[tokio::test]
+    async fn configured_download_dir_moves_relative_outputs() {
+        let base = serve(|req| {
+            if req.starts_with("HEAD") { head(4, "rel") } else { partial(b"abcd") }
+        })
+        .await;
+        let dir = tmp_dir("settings-output");
+        crate::settings::save(
+            &dir,
+            &crate::settings::Settings { download_dir: "files".into(), ..Default::default() },
+        )
+        .unwrap();
+        let engine = Engine::new(dir.clone()).unwrap();
+        let m = engine
+            .submit(&base, "x.bin", vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(Path::new(&m.output), dir.join("files").join("x.bin"));
     }
 
     /// A GitHub repo URL must route without a single HEAD request: there is no

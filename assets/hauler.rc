@@ -3,8 +3,8 @@
 1 ICON "hauler.ico"
 
 VS_VERSION_INFO VERSIONINFO
-  FILEVERSION     0,2,3,0
-  PRODUCTVERSION  0,2,3,0
+  FILEVERSION     0,2,4,0
+  PRODUCTVERSION  0,2,4,0
   FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
   FILEFLAGS       0x0L
   FILEOS          VOS_NT_WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "rmbg58"
       VALUE "FileDescription",  "hauler - agent-native downloader"
-      VALUE "FileVersion",      "0.2.3"
+      VALUE "FileVersion",      "0.2.4"
       VALUE "InternalName",     "hauler"
       VALUE "LegalCopyright",   "MIT License"
       VALUE "OriginalFilename", "hauler.exe"
       VALUE "ProductName",      "hauler"
-      VALUE "ProductVersion",   "0.2.3"
+      VALUE "ProductVersion",   "0.2.4"
     END
   END
   BLOCK "VarFileInfo"

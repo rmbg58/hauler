@@ -86,8 +86,10 @@ re-downloading from zero.
   publisher provides one.
 - The task state lives in `<download dir>/tasks.json`; concurrent `hauler`
   commands (and the GUI) share it safely.
-- Relative `--output` paths are resolved against the download directory, not the
-  process cwd. Prefer absolute paths anyway.
+- Relative `--output` paths are resolved against the download directory from
+  `<download dir>/settings.json` (the state dir when unset), not the process cwd.
+  Prefer absolute paths anyway. The same settings file supplies default connection
+  count and speed cap to all three entry points; no token is stored there.
 - Remove finished records after reading them, so a long-lived workspace does not
   accumulate thousands of entries. `remove` refuses a task that is still
   running — `cancel` it first.

@@ -182,6 +182,18 @@ hauler submit "https://codeload.github.com/owner/name/zip/refs/heads/main" --out
 hauler repo "https://github.com/owner/name" ./name --token "$GITHUB_TOKEN" --subdir src
 ```
 
+### 默认下载目录与设置
+
+GUI 顶栏的「设置」可以改默认下载目录、默认连接数、默认限速和外观，保存在状态目录的
+`settings.json`；相对 `--output` 会基于该目录解析，CLI / MCP / GUI 共用同一份配置，
+绝对路径永远优先。也可以直接编辑这个文件（留空 `download_dir` 就等于状态目录）：
+
+```json
+{"download_dir":"/Users/you/Downloads","connections":16,"max_speed":"","theme":"system"}
+```
+
+不保存 GitHub token：凭据只在单次提交中使用，不会写进配置文件。
+
 ---
 
 ## 接入 AI Agent：MCP 还是 Skill
@@ -499,6 +511,7 @@ src/
   bt.rs          BitTorrent 封装（可选 feature）
   mirrors.rs     镜像路由
   ratelimit.rs   进程级令牌桶
+  settings.rs    默认下载目录 / 连接数 / 限速 / 主题
   model.rs       任务状态模型
   skill.md       安装时写入 agent 的 SKILL.md 模板
 ```

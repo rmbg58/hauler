@@ -15,6 +15,7 @@ mod naming;
 mod ratelimit;
 mod repo;
 mod repo_task;
+mod settings;
 
 use clap::Parser;
 
