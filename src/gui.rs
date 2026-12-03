@@ -23,7 +23,7 @@
 //!     to rank mirrors; doing that inside `update()` freezes the window. Every
 //!     network call is spawned onto the tokio runtime.
 use crate::app::App;
-use crate::model::{TaskKind, TaskResult, TaskStatus};
+use crate::model::{TaskResult, TaskStatus};
 use crate::naming::derive_submission_output;
 use crate::ratelimit::parse_speed;
 use crate::settings::{Settings, Theme};
@@ -318,6 +318,21 @@ enum RemoveDialog {
     ConfirmFiles { target: RemoveTarget },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusFilter {
+    All,
+    Active,
+    Finished,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    Status,
+    Name,
+    Size,
+}
+
 struct DownloadGui {
     app: Arc<App>,
     rt: tokio::runtime::Handle,
@@ -331,6 +346,9 @@ struct DownloadGui {
     selected: Option<String>,
     hover_row: Option<String>,
     url_input: String,
+    search_input: String,
+    status_filter: StatusFilter,
+    sort_mode: SortMode,
     output_input: String,
     token_input: String,
     speed_input: String,
@@ -382,6 +400,9 @@ impl DownloadGui {
             selected: None,
             hover_row: None,
             url_input: String::new(),
+            search_input: String::new(),
+            status_filter: StatusFilter::All,
+            sort_mode: SortMode::Status,
             output_input: String::new(),
             token_input: String::new(),
             speed_input: settings.max_speed.clone(),
@@ -436,14 +457,68 @@ impl DownloadGui {
         }
     }
 
+    /// Tasks actually drawn: search + status filter + the chosen sort.
+    /// Filtering happens on a clone so `refresh` stays the only writer.
+    fn visible_tasks(&self) -> Vec<TaskResult> {
+        let q = self.search_input.trim().to_ascii_lowercase();
+        let mut v: Vec<TaskResult> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                if !q.is_empty() && !file_name(&t.path).to_ascii_lowercase().contains(&q) {
+                    return false;
+                }
+                match self.status_filter {
+                    StatusFilter::All => true,
+                    StatusFilter::Active => matches!(
+                        t.status,
+                        TaskStatus::Active | TaskStatus::Pending | TaskStatus::Paused
+                    ),
+                    StatusFilter::Finished => t.status == TaskStatus::Complete,
+                    StatusFilter::Failed => {
+                        t.status == TaskStatus::Error || t.status == TaskStatus::Canceled
+                    }
+                }
+            })
+            .cloned()
+            .collect();
+        match self.sort_mode {
+            SortMode::Status => {
+                v.sort_by(|a, b| status_rank(&a.status).cmp(&status_rank(&b.status)))
+            }
+            SortMode::Name => v.sort_by(|a, b| file_name(&a.path).cmp(file_name(&b.path))),
+            SortMode::Size => v.sort_by(|a, b| b.downloaded.cmp(&a.downloaded)),
+        }
+        v
+    }
+
+    /// Sum of the live samples, with the same short sticky window the rows use.
+    fn aggregate_speed(&self) -> u64 {
+        let now = std::time::Instant::now();
+        self.tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Active)
+            .map(|t| {
+                t.speed_bps
+                    .filter(|&b| b > 0)
+                    .or_else(|| {
+                        self.speed_memo.get(&t.task_id).and_then(|s| {
+                            if now.duration_since(s.at) < Duration::from_secs(3) {
+                                Some(s.bps)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
     fn set_status(&self, msg: impl Into<String>) {
         if let Ok(mut s) = self.status.lock() {
             *s = msg.into();
         }
-    }
-
-    fn status_text(&self) -> String {
-        self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     fn is_busy(&self) -> bool {
@@ -1198,28 +1273,6 @@ fn field(
     inner.inner
 }
 
-/// Same "well" as `field`, but multi-line so one paste can hold several URLs.
-fn multiline_field(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    buf: &mut String,
-    width: f32,
-    hint: &str,
-) -> egui::Response {
-    let inner = egui::Frame::NONE
-        .fill(p.field)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            let te = egui::TextEdit::multiline(buf)
-                .frame(false)
-                .desired_width(width)
-                .hint_text(RichText::new(hint).color(p.tertiary));
-            ui.add_sized(Vec2::new(width, 38.0), te)
-        });
-    inner.inner
-}
-
 /// Disclosure chevron, drawn as two strokes. U+203A came out as a stray comma
 /// with the bundled SF face, and a glyph that is wrong is worse than none.
 fn chevron(ui: &mut egui::Ui, open: bool, color: Color32) -> egui::Rect {
@@ -1255,51 +1308,6 @@ fn stat(ui: &mut egui::Ui, text: &str, color: Color32) {
             .color(color)
             .family(FontFamily::Name(CJK_UI.into())),
     );
-}
-
-/// Right-aligned "进行中 1 · 共 3", optionally followed by a clear action.
-///
-/// Returns true when the user asked to clear finished tasks. The button lives in
-/// this row rather than a toolbar because it only makes sense next to the count
-/// it is about to change.
-fn stat_row(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    active: usize,
-    total: usize,
-    finished: usize,
-    cjk: bool,
-) -> bool {
-    let mut open_picker = false;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if finished > 0 {
-            // One button covers both jobs: delete every finished record, or
-            // untick a few and delete the rest. No separate mode to enter.
-            if action_button(ui, p, l(cjk, "清除记录", "Clear records"), 26.0, ButtonStyle::Quiet, true)
-                .on_hover_text(l(
-                    cjk,
-                    "勾选要删除的记录；文件默认保留，可再确认一并删除",
-                    "Pick which records to remove; files are kept unless you confirm otherwise",
-                ))
-                .clicked()
-            {
-                open_picker = true;
-            }
-            ui.add_space(12.0);
-        }
-        stat(ui, &total.to_string(), p.secondary);
-        ui.add_space(4.0);
-        stat(ui, l(cjk, "共", "of"), p.tertiary);
-        if active > 0 {
-            ui.add_space(9.0);
-            stat(ui, "·", p.tertiary);
-            ui.add_space(9.0);
-            stat(ui, &active.to_string(), p.secondary);
-            ui.add_space(4.0);
-            stat(ui, l(cjk, "进行中", "active"), p.tertiary);
-        }
-    });
-    open_picker
 }
 
 /// Sort weight for the task list: live work first, finished work last.
@@ -1385,92 +1393,156 @@ impl eframe::App for DownloadGui {
         // reference into it across them does not compile. Every field is Copy.
         let p = self.p.clone();
         let busy = self.is_busy();
-        let active = self.tasks.iter().filter(|t| t.status == TaskStatus::Active).count();
 
-        // ---------------------------------------------------------- toolbar
-        let compose = egui::TopBottomPanel::top("compose")
+        // Dropped links land in the composer as extra lines. egui surfaces the
+        // drop once as an event; reading it every frame would duplicate it.
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| {
+                    f.path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| Some(f.name.clone()))
+                })
+                .collect()
+        });
+        for item in dropped {
+            let line = item.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if !self.url_input.is_empty() && !self.url_input.ends_with('\n') {
+                self.url_input.push('\n');
+            }
+            self.url_input.push_str(line);
+            self.url_input.push('\n');
+        }
+
+        // ------------------------------------------------------- top toolbar
+        // Sort / filter / search borrow the FDM idea of controlling a dense
+        // list from one strip, but stay quiet: no borders, no coloured chips.
+        let toolbar = egui::TopBottomPanel::top("toolbar")
             .frame(
                 egui::Frame::NONE
                     .fill(p.surface)
-                    .inner_margin(Margin::symmetric(24, 18)),
+                    .inner_margin(Margin::symmetric(24, 10)),
             )
             .show(ctx, |ui| {
-                // One compact row: gear + link box + Add. The old layout spent
-                // a full 56 px line on a lonely settings button.
-                let url_count = self
-                    .url_input
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .count();
                 ui.horizontal(|ui| {
-                    if gear_button(ui, &p, 26.0)
-                        .on_hover_text(l(cjk, "设置", "Settings"))
-                        .clicked()
-                    {
-                        self.settings_draft = Some(self.settings.clone());
-                        self.settings_error = None;
-                    }
-                    ui.add_space(10.0);
-                    let w = ui.available_width() - 96.0 - 36.0;
-                    let resp = multiline_field(
+                    let sort_label = format!(
+                        "{} {}",
+                        l(cjk, "排序", "Sort"),
+                        match self.sort_mode {
+                            SortMode::Status => l(cjk, "状态", "status"),
+                            SortMode::Name => l(cjk, "名称", "name"),
+                            SortMode::Size => l(cjk, "大小", "size"),
+                        }
+                    );
+                    let mut sort = self.sort_mode;
+                    ui.menu_button(
+                        RichText::new(sort_label).size(12.0).color(p.secondary),
+                        |ui| {
+                            for (mode, label) in [
+                                (SortMode::Status, l(cjk, "状态优先", "Status first")),
+                                (SortMode::Name, l(cjk, "按名称", "By name")),
+                                (SortMode::Size, l(cjk, "按大小", "By size")),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    sort = mode;
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
+                    self.sort_mode = sort;
+
+                    ui.add_space(6.0);
+                    let filter_label = format!(
+                        "{} {}",
+                        l(cjk, "状态", "State"),
+                        match self.status_filter {
+                            StatusFilter::All => l(cjk, "全部", "all"),
+                            StatusFilter::Active => l(cjk, "进行中", "active"),
+                            StatusFilter::Finished => l(cjk, "已完成", "done"),
+                            StatusFilter::Failed => l(cjk, "失败", "failed"),
+                        }
+                    );
+                    let mut filter = self.status_filter;
+                    ui.menu_button(
+                        RichText::new(filter_label).size(12.0).color(p.secondary),
+                        |ui| {
+                            for (mode, label) in [
+                                (StatusFilter::All, l(cjk, "全部", "All")),
+                                (StatusFilter::Active, l(cjk, "进行中", "Active")),
+                                (StatusFilter::Finished, l(cjk, "已完成", "Done")),
+                                (StatusFilter::Failed, l(cjk, "失败", "Failed")),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    filter = mode;
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
+                    self.status_filter = filter;
+
+                    ui.add_space(12.0);
+                    field(
                         ui,
                         &p,
-                        &mut self.url_input,
-                        w,
-                        l(
-                            cjk,
-                            "每行一个链接，⌘/Ctrl + 回车添加",
-                            "One link per line, Cmd/Ctrl+Enter to add",
-                        ),
+                        &mut self.search_input,
+                        180.0,
+                        l(cjk, "搜索任务", "Search tasks"),
+                        false,
                     );
-                    let enter = ui.input(|i| {
-                        i.key_pressed(egui::Key::Enter) && (i.modifiers.command || i.modifiers.ctrl)
-                    }) && !busy;
-                    let _ = resp;
-                    ui.add_space(4.0);
-                    let label = if busy {
-                        l(cjk, "准备中…", "Starting…").to_string()
-                    } else if url_count > 1 {
-                        format!("{} {}", l(cjk, "添加", "Add"), url_count)
-                    } else {
-                        l(cjk, "添加", "Add").to_string()
-                    };
-                    if action_button(ui, &p, &label, 52.0, ButtonStyle::Primary, !busy).clicked()
-                        || enter
-                    {
-                        self.add_downloads();
+
+                    ui.add_space(8.0);
+                    let t = ui
+                        .horizontal(|ui| {
+                            let r = chevron(ui, self.show_advanced, p.secondary);
+                            let lab = ui.add(
+                                egui::Label::new(
+                                    RichText::new(l(cjk, "高级", "Advanced"))
+                                        .size(12.0)
+                                        .color(p.secondary),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            lab.rect.union(r)
+                        })
+                        .inner;
+                    let t = ui.interact(t, egui::Id::new("adv-toggle"), Sense::click());
+                    if t.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if t.clicked() {
+                        self.show_advanced = !self.show_advanced;
                     }
                 });
+            });
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("toolbar-hair"),
+        ))
+        .hline(
+            toolbar.response.rect.x_range(),
+            toolbar.response.rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, p.separator),
+        );
 
-                ui.add_space(10.0);
-                // One disclosure hides three secondary fields. Collapsed is the
-                // default so the first screen asks for exactly one decision.
-                let t = ui
-                    .horizontal(|ui| {
-                        let r = chevron(ui, self.show_advanced, p.secondary);
-                        let lab = ui.add(
-                            egui::Label::new(
-                                RichText::new(l(cjk, "高级选项", "Advanced"))
-                                    .size(12.0)
-                                    .color(p.secondary),
-                            )
-                            .sense(Sense::click()),
-                        );
-                        lab.rect.union(r)
-                    })
-                    .inner;
-                let t = ui.interact(t, egui::Id::new("adv-toggle"), Sense::click());
-                if t.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if t.clicked() {
-                    self.show_advanced = !self.show_advanced;
-                }
-                if self.show_advanced {
-                    ui.add_space(10.0);
+        if self.show_advanced {
+            let adv = egui::TopBottomPanel::top("advanced")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .inner_margin(Margin::symmetric(24, 12)),
+                )
+                .show(ctx, |ui| {
                     egui::Grid::new("adv")
                         .num_columns(2)
-                        .spacing(Vec2::new(16.0, 10.0))
+                        .spacing(Vec2::new(16.0, 8.0))
                         .show(ui, |ui| {
                             ui.label(RichText::new(l(cjk, "输出路径", "Save as")).size(12.0).color(p.secondary));
                             field(
@@ -1482,14 +1554,12 @@ impl eframe::App for DownloadGui {
                                 false,
                             );
                             ui.end_row();
-
                             ui.label(RichText::new(l(cjk, "连接数", "Connections")).size(12.0).color(p.secondary));
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().slider_width = 200.0;
                                 ui.add(egui::Slider::new(&mut self.connections, 1..=64));
                             });
                             ui.end_row();
-
                             ui.label(RichText::new(l(cjk, "限速", "Rate limit")).size(12.0).color(p.secondary));
                             ui.horizontal(|ui| {
                                 field(ui, &p, &mut self.speed_input, 46.0, "0", false);
@@ -1500,7 +1570,6 @@ impl eframe::App for DownloadGui {
                                 );
                             });
                             ui.end_row();
-
                             ui.label(RichText::new("Token").size(12.0).color(p.secondary));
                             field(
                                 ui,
@@ -1512,71 +1581,187 @@ impl eframe::App for DownloadGui {
                             );
                             ui.end_row();
                         });
-                }
-            });
-        // Hairline instead of a bordered box: space separates, a 1px line confirms.
-        let hair = egui::LayerId::new(egui::Order::Middle, egui::Id::new("hairlines"));
-        ctx.layer_painter(hair).hline(
-            compose.response.rect.x_range(),
-            compose.response.rect.bottom() - 0.5,
-            Stroke::new(1.0_f32, p.separator),
-        );
+                });
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("adv-hair"),
+            ))
+            .hline(
+                adv.response.rect.x_range(),
+                adv.response.rect.bottom() - 0.5,
+                Stroke::new(1.0_f32, p.separator),
+            );
+        }
 
         // ------------------------------------------------------- status bar
-        // An empty bar saying "select a task" is noise. Show it only when there
-        // is a status message or a selected task with actual actions.
-        let show_actions = self.selected.is_some() || !self.status_text().is_empty();
-        if show_actions {
-        let actions = egui::TopBottomPanel::bottom("actions")
+        // Always present: aggregate throughput is the one number worth seeing
+        // even when no row is selected, just like the bottom strip in FDM.
+        let active_now = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Active)
+            .count();
+        let total_bps = self.aggregate_speed();
+        let statusbar = egui::TopBottomPanel::bottom("statusbar")
             .frame(
                 egui::Frame::NONE
                     .fill(p.surface)
-                    .inner_margin(Margin::symmetric(24, 12)),
+                    .inner_margin(Margin::symmetric(24, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(self.status_text()).size(11.5).color(p.secondary));
-
+                    stat(
+                        ui,
+                        &format!("↓ {}/s", human_size(total_bps)),
+                        if total_bps > 0 { p.green } else { p.tertiary },
+                    );
+                    ui.add_space(10.0);
+                    stat(
+                        ui,
+                        &format!(
+                            "{} {}",
+                            active_now,
+                            l(cjk, "个进行中", "active")
+                        ),
+                        p.secondary,
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let sel = self.selected_task().cloned();
-                        // Only the actions that apply to the selected task. A row of
-                        // three greyed-out buttons is noise, not an affordance.
                         let Some(t) = sel else { return };
                         let st = t.status.clone();
                         if matches!(st, TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending) {
-                            if action_button(ui, &p, l(cjk, "取消", "Cancel"), 28.0, ButtonStyle::Quiet, true).clicked() {
+                            if action_button(ui, &p, l(cjk, "取消", "Cancel"), 26.0, ButtonStyle::Quiet, true).clicked() {
                                 self.action_on_selected("cancel");
                             }
                         }
                         if st == TaskStatus::Active {
-                            if action_button(ui, &p, l(cjk, "暂停", "Pause"), 28.0, ButtonStyle::Quiet, true).clicked() {
+                            if action_button(ui, &p, l(cjk, "暂停", "Pause"), 26.0, ButtonStyle::Quiet, true).clicked() {
                                 self.action_on_selected("pause");
                             }
                         }
                         if matches!(
                             st,
                             TaskStatus::Paused | TaskStatus::Pending | TaskStatus::Error | TaskStatus::Canceled
-                        ) && action_button(ui, &p, l(cjk, "继续", "Resume"), 28.0, ButtonStyle::Quiet, true).clicked()
+                        ) && action_button(ui, &p, l(cjk, "继续", "Resume"), 26.0, ButtonStyle::Quiet, true).clicked()
                         {
                             self.action_on_selected("start");
+                        }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(file_name(&t.path)).size(11.5).color(p.secondary));
+                    });
+                });
+            });
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("status-hair"),
+        ))
+        .hline(
+            statusbar.response.rect.x_range(),
+            statusbar.response.rect.top() + 0.5,
+            Stroke::new(1.0_f32, p.separator),
+        );
+
+        // -------------------------------------------------------- composer
+        // Wide link box with both controls floating INSIDE it: settings at the
+        // top-right, add at the bottom-right. The text area reserves their
+        // column, so a long URL can never run underneath either button.
+        let url_count = self
+            .url_input
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        let composer = egui::TopBottomPanel::bottom("composer")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.bg)
+                    .inner_margin(Margin::symmetric(24, 10)),
+            )
+            .show(ctx, |ui| {
+                let rect = egui::Rect::from_min_size(
+                    ui.available_rect_before_wrap().min,
+                    Vec2::new(ui.available_width(), 92.0),
+                );
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(12), p.surface);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(12),
+                    Stroke::new(1.0_f32, p.separator),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = rect.shrink(12.0);
+                let mut add_clicked = false;
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.horizontal(|ui| {
+                        let reserve = 104.0_f32;
+                        let text_w = (ui.available_width() - reserve).max(140.0);
+                        let resp = ui.add_sized(
+                            Vec2::new(text_w, 68.0),
+                            egui::TextEdit::multiline(&mut self.url_input)
+                                .frame(false)
+                                .hint_text(
+                                    RichText::new(l(
+                                        cjk,
+                                        "每行一个链接，可批量粘贴或拖入；⌘/Ctrl + 回车添加",
+                                        "One link per line, paste or drop many; Cmd/Ctrl+Enter to add",
+                                    ))
+                                    .color(p.tertiary),
+                                ),
+                        );
+                        ui.vertical(|ui| {
+                            ui.set_width(reserve - 8.0);
+                            ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
+                                if gear_button(ui, &p, 24.0)
+                                    .on_hover_text(l(cjk, "设置", "Settings"))
+                                    .clicked()
+                                {
+                                    self.settings_draft = Some(self.settings.clone());
+                                    self.settings_error = None;
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                                let label = if busy {
+                                    l(cjk, "准备中…", "Starting…").to_string()
+                                } else if url_count > 1 {
+                                    format!("{} {}", l(cjk, "添加", "Add"), url_count)
+                                } else {
+                                    l(cjk, "添加", "Add").to_string()
+                                };
+                                add_clicked = action_button(
+                                    ui,
+                                    &p,
+                                    &label,
+                                    30.0,
+                                    ButtonStyle::Primary,
+                                    !busy,
+                                )
+                                .clicked();
+                            });
+                        });
+                        let enter = ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter)
+                                && (i.modifiers.command || i.modifiers.ctrl)
+                        }) && !busy;
+                        let _ = resp;
+                        if add_clicked || enter {
+                            self.add_downloads();
                         }
                     });
                 });
             });
-        ctx.layer_painter(hair).hline(
-            actions.response.rect.x_range(),
-            actions.response.rect.top() + 0.5,
-            Stroke::new(1.0_f32, p.separator),
-        );
-        }
+        let _ = composer;
 
-        // ------------------------------------------------------ task cards
+        // ------------------------------------------------------- task list
+        // A dense table borrows FDM's information density, not its chrome:
+        // one line per task, a hairline progress rule under the name, and all
+        // secondary facts in fixed columns so nothing shifts on hover.
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.bg))
             .show(ctx, |ui| {
                 if self.tasks.is_empty() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(90.0);
+                        ui.add_space(80.0);
                         ui.label(
                             RichText::new(l(cjk, "还没有下载任务", "No downloads yet"))
                                 .size(15.0)
@@ -1586,8 +1771,8 @@ impl eframe::App for DownloadGui {
                         ui.label(
                             RichText::new(l(
                                 cjk,
-                                "把链接粘到上方，回车即可开始",
-                                "Paste a link above and press Enter",
+                                "把链接粘到下面的框里，回车即可开始",
+                                "Paste a link below and press Enter",
                             ))
                             .size(12.0)
                             .color(p.tertiary),
@@ -1596,6 +1781,7 @@ impl eframe::App for DownloadGui {
                     return;
                 }
 
+                let visible = self.visible_tasks();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1606,13 +1792,9 @@ impl eframe::App for DownloadGui {
                             .filter(|t| t.status.is_terminal())
                             .count();
                         let mut open_picker = false;
-                        // Section header and count share one row, laid out on the
-                        // same optical column as the cards (20 px inset each side)
-                        // instead of floating in the window chrome. Both sides are
-                        // 11 px, so the label and the numbers sit on one baseline.
                         ui.horizontal(|ui| {
-                            ui.add_space(20.0);
-                            let w = ui.available_width() - 20.0;
+                            ui.add_space(24.0);
+                            let w = ui.available_width() - 24.0;
                             ui.vertical(|ui| {
                                 ui.set_width(w);
                                 ui.horizontal(|ui| {
@@ -1622,14 +1804,26 @@ impl eframe::App for DownloadGui {
                                             .color(p.tertiary)
                                             .family(FontFamily::Name(CJK_UI.into())),
                                     );
-                                    open_picker = stat_row(
-                                        ui,
-                                        &p,
-                                        active,
-                                        self.tasks.len(),
-                                        finished,
-                                        cjk,
-                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if finished > 0
+                                            && action_button(
+                                                ui,
+                                                &p,
+                                                l(cjk, "清除记录", "Clear records"),
+                                                26.0,
+                                                ButtonStyle::Quiet,
+                                                true,
+                                            )
+                                            .on_hover_text(l(
+                                                cjk,
+                                                "勾选要删除的记录；文件默认保留，可再确认一并删除",
+                                                "Pick which records to remove; files are kept unless you confirm otherwise",
+                                            ))
+                                            .clicked()
+                                        {
+                                            open_picker = true;
+                                        }
+                                    });
                                 });
                             });
                         });
@@ -1651,40 +1845,47 @@ impl eframe::App for DownloadGui {
                         }
                         ui.add_space(6.0);
 
+                        if visible.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(40.0);
+                                ui.label(
+                                    RichText::new(l(cjk, "没有匹配的任务", "No matching tasks"))
+                                        .size(13.0)
+                                        .color(p.tertiary),
+                                );
+                            });
+                            return;
+                        }
+
                         let mut new_hover: Option<String> = None;
                         let mut clicked: Option<String> = None;
-
-                        for t in &self.tasks {
+                        let mut remove: Option<String> = None;
+                        let mut reveal: Option<String> = None;
+                        for t in &visible {
                             let selected = self.selected.as_deref() == Some(t.task_id.as_str());
                             let hovered = self.hover_row.as_deref() == Some(t.task_id.as_str());
-                            let card = if selected {
+                            let fill = if selected {
                                 p.accent.gamma_multiply(0.10)
                             } else if hovered {
                                 p.surface.gamma_multiply(0.97)
                             } else {
                                 p.surface
                             };
-
-                            // The card body is a vertical stack, so it needs a
-                            // top-down child. `allocate_ui` with a zero height -
-                            // or a bare Frame::show inside a horizontal ui -
-                            // clips everything after the first row: the progress
-                            // bar then collapses to a single dot.
-                            let mut card_rect = egui::Rect::NOTHING;
-                            let mut reveal = false;
-                            let mut remove = false;
+                            let mut row_rect = egui::Rect::NOTHING;
+                            let mut row_reveal = false;
+                            let mut row_remove = false;
                             ui.horizontal(|ui| {
-                                ui.add_space(20.0);
-                                let width = ui.available_width() - 20.0;
+                                ui.add_space(24.0);
+                                let width = ui.available_width() - 24.0;
                                 ui.vertical(|ui| {
                                     ui.set_width(width);
                                     let frame = egui::Frame::NONE
-                                        .fill(card)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .inner_margin(Margin::symmetric(16, 13))
+                                        .fill(fill)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(12, 8))
                                         .show(ui, |ui| {
-                                            ui.set_width(width - 32.0);
-                                            (reveal, remove) = task_card_body(
+                                            ui.set_width(width - 24.0);
+                                            (row_reveal, row_remove) = task_row(
                                                 ui,
                                                 t,
                                                 &p,
@@ -1693,51 +1894,49 @@ impl eframe::App for DownloadGui {
                                                 hovered,
                                             );
                                         });
-                                    card_rect = frame.response.rect;
+                                    row_rect = frame.response.rect;
                                 });
                             });
-                            {
-                                let id = ui.make_persistent_id(("task", &t.task_id));
-                                let resp = ui.interact(card_rect, id, Sense::click());
-                                let hovered = resp.hovered();
-                                let was_clicked = resp.clicked();
-                                if hovered {
-                                    new_hover = Some(t.task_id.clone());
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    // Documentation snapshots must not depend on
-                                    // where the pointer happened to be parked.
-                                    #[cfg(debug_assertions)]
-                                    let tooltips_off = self.snapshot.is_some();
-                                    #[cfg(not(debug_assertions))]
-                                    let tooltips_off = false;
+                            let id = ui.make_persistent_id(("task", &t.task_id));
+                            let resp = ui.interact(row_rect, id, Sense::click());
+                            if resp.hovered() {
+                                new_hover = Some(t.task_id.clone());
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                #[cfg(debug_assertions)]
+                                let tooltips_off = self.snapshot.is_some();
+                                #[cfg(not(debug_assertions))]
+                                let tooltips_off = false;
+                                if !tooltips_off {
                                     let (tid, tpath) = (t.task_id.clone(), t.path.clone());
-                                    if !tooltips_off {
-                                        resp.on_hover_ui(|ui| {
-                                            ui.label(RichText::new(tid).size(11.5).monospace());
-                                            ui.label(
-                                                RichText::new(tpath).size(11.5).color(p.secondary),
-                                            );
-                                        });
-                                    }
-                                }
-                                if was_clicked {
-                                    clicked = Some(t.task_id.clone());
+                                    resp.clone().on_hover_ui(|ui| {
+                                        ui.label(RichText::new(tid).size(11.5).monospace());
+                                        ui.label(RichText::new(tpath).size(11.5).color(p.secondary));
+                                    });
                                 }
                             }
-                            if remove {
-                                self.pending_remove = Some(RemoveDialog::Choose {
-                                    target: RemoveTarget::One(t.task_id.clone()),
-                                });
+                            if resp.clicked() {
+                                clicked = Some(t.task_id.clone());
                             }
-                            if reveal {
-                                reveal_in_file_manager(&t.path);
+                            if row_remove {
+                                remove = Some(t.task_id.clone());
                             }
-                            ui.add_space(8.0);
+                            if row_reveal {
+                                reveal = Some(t.path.clone());
+                            }
+                            ui.add_space(2.0);
                         }
 
                         self.hover_row = new_hover;
                         if let Some(id) = clicked {
                             self.selected = Some(id);
+                        }
+                        if let Some(id) = remove {
+                            self.pending_remove = Some(RemoveDialog::Choose {
+                                target: RemoveTarget::One(id),
+                            });
+                        }
+                        if let Some(path) = reveal {
+                            reveal_in_file_manager(&path);
                         }
                         ui.add_space(8.0);
                     });
@@ -1763,14 +1962,10 @@ struct StickySpeed {
     at: std::time::Instant,
 }
 
-/// One task row: name + state, a thin bar while it is in motion, then a single
-/// metrics line. Anything that is not actionable is left out or tooltipped.
-///
-/// A finished task deliberately has **no bar**: `egui::ProgressBar` at 100% is a
-/// full-width saturated rule, and four of them drown out the one card that is
-/// still moving. Progress belongs only where progress exists; a finished task is
-/// summarised by its size and its verification result.
-fn task_card_body(
+/// One compact table row. Fixed columns keep every fact in the same place:
+/// name (with progress rule), size, status, speed, ETA, actions. Hovering only
+/// reveals controls inside the last column, so nothing else moves.
+fn task_row(
     ui: &mut egui::Ui,
     t: &TaskResult,
     p: &Palette,
@@ -1788,30 +1983,107 @@ fn task_card_body(
     };
     let done = t.status == TaskStatus::Complete;
 
-    ui.horizontal(|ui| {
-        // Status dot instead of an icon font: no glyph dependency.
-        let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
-        ui.painter().circle_filled(dot.center(), 3.5, status_color(&t.status, p));
+    let width = ui.available_width();
+    let fixed = 78.0 + 78.0 + 92.0 + 66.0 + 68.0 + 8.0 * 5.0;
+    let name_w = (width - fixed).max(140.0);
 
-        let name = file_name(&t.path);
-        ui.add(
-            egui::Label::new(RichText::new(name).size(13.5).color(p.text))
-                .truncate(),
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.vertical(|ui| {
+            ui.set_width(name_w);
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot.center(), 3.5, status_color(&t.status, p));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(file_name(&t.path)).size(12.5).color(p.text),
+                    )
+                    .truncate(),
+                );
+            });
+            if !done {
+                ui.add_space(4.0);
+                let fill = if t.status == TaskStatus::Error {
+                    p.track
+                } else {
+                    p.accent
+                };
+                if total > 0 {
+                    progress_bar(ui, progress, fill, p);
+                } else if t.status == TaskStatus::Active {
+                    let now = ui.input(|i| i.time);
+                    indeterminate_bar(ui, fill, p, now);
+                } else {
+                    progress_bar(ui, 0.0, fill, p);
+                }
+            } else {
+                ui.add_space(9.0);
+            }
+        });
+
+        let size = if total > 0 { total } else { t.downloaded };
+        let size_text = if total == 0 && t.downloaded == 0 {
+            l(cjk, "未知", "unknown").to_string()
+        } else {
+            human_size(size)
+        };
+        ui.add_sized(
+            Vec2::new(78.0, 18.0),
+            egui::Label::new(RichText::new(size_text).size(11.5).color(p.secondary)).truncate(),
         );
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Delete lives on the record itself, revealed only while hovered so
-            // a finished list stays quiet. Still goes through the same confirm.
-            if hover_delete(ui, &p, hovered && t.status.is_terminal(), 24.0) {
+        let state = egui::Label::new(
+            RichText::new(status_text(&t.status, cjk))
+                .size(11.5)
+                .color(status_color(&t.status, p)),
+        )
+        .truncate();
+        let state = ui.add_sized(Vec2::new(78.0, 18.0), state);
+        if t.status == TaskStatus::Error {
+            state.on_hover_text(
+                t.error
+                    .clone()
+                    .unwrap_or_else(|| l(cjk, "未知错误", "unknown error").to_string()),
+            );
+        }
+
+        let bps = t
+            .speed_bps
+            .filter(|&b| b > 0)
+            .or_else(|| sticky.map(|s| s.bps))
+            .unwrap_or(0);
+        let speed = if t.status == TaskStatus::Active && bps > 0 {
+            format!("{}/s", human_size(bps))
+        } else {
+            "—".to_string()
+        };
+        ui.add_sized(
+            Vec2::new(92.0, 18.0),
+            egui::Label::new(RichText::new(speed).size(11.5).color(p.secondary)).truncate(),
+        );
+
+        let eta = t
+            .eta_secs
+            .filter(|&e| e > 0)
+            .or_else(|| sticky.and_then(|s| s.eta));
+        let eta_text = if t.status == TaskStatus::Active {
+            eta.map(human_eta).unwrap_or_else(|| "—".to_string())
+        } else {
+            "—".to_string()
+        };
+        ui.add_sized(
+            Vec2::new(66.0, 18.0),
+            egui::Label::new(RichText::new(eta_text).size(11.5).color(p.secondary)).truncate(),
+        );
+
+        ui.horizontal(|ui| {
+            ui.set_width(68.0);
+            if hover_delete(ui, p, hovered && t.status.is_terminal(), 20.0) {
                 remove = true;
             }
-            if hovered {
-                ui.add_space(6.0);
-            }
-            // The folder action belongs to THIS record, not behind a selection
-            // + bottom-toolbar round trip.
             if done
-                && action_button(ui, p, l(cjk, "打开", "Open"), 26.0, ButtonStyle::Quiet, true)
+                && action_button(ui, p, l(cjk, "打开", "Open"), 24.0, ButtonStyle::Quiet, true)
                     .on_hover_text(l(
                         cjk,
                         "在文件夹中显示已下载的内容",
@@ -1821,108 +2093,8 @@ fn task_card_body(
             {
                 reveal = true;
             }
-            ui.label(
-                RichText::new(status_text(&t.status, cjk))
-                    .size(11.5)
-                    .color(status_color(&t.status, p)),
-            );
-            // 100% next to "已完成" says the same thing twice.
-            if !done && total > 0 {
-                ui.label(
-                    RichText::new(format!("{:.0}%", progress * 100.0))
-                        .size(11.5)
-                        .color(p.secondary),
-                );
-            } else if !done {
-                // No Content-Length: a percentage would be a fabrication.
-                ui.label(
-                    RichText::new(l(cjk, "大小未知", "size unknown"))
-                        .size(11.5)
-                        .color(p.secondary),
-                );
-            }
         });
     });
-
-    if !done {
-        ui.add_space(7.0);
-        let fill = if t.status == TaskStatus::Error { p.track } else { p.accent };
-        if total > 0 {
-            progress_bar(ui, progress, fill, p);
-        } else if t.status == TaskStatus::Active {
-            // A zero-filled bar is indistinguishable from a stalled download.
-            // Sweep a stub instead so "unknown" still looks alive.
-            let now = ui.input(|i| i.time);
-            indeterminate_bar(ui, fill, p, now);
-        } else {
-            progress_bar(ui, 0.0, fill, p);
-        }
-    }
-
-    // One metrics line, ordered by what a person checks next.
-    let mut parts: Vec<String> = Vec::new();
-    match t.status {
-        TaskStatus::Error => {
-            let e = t.error.clone().unwrap_or_else(|| l(cjk, "未知错误", "unknown error").to_string());
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(e).size(11.5).color(p.red)).truncate());
-            return (reveal, remove);
-        }
-        TaskStatus::Complete => {
-            parts.push(human_size(t.downloaded));
-            if t.kind == TaskKind::Repo {
-                parts.push(l(cjk, "逐文件校验通过", "all files verified").to_string());
-            } else if t.sha256_verified == Some(true) {
-                parts.push(l(cjk, "校验通过", "verified").to_string());
-            } else if t.integrity == "unverified" {
-                parts.push(l(cjk, "完整性未验证", "not verified").to_string());
-            }
-        }
-        _ => {
-            if total > 0 {
-                parts.push(format!("{} / {}", human_size(t.downloaded), human_size(total)));
-            } else if t.downloaded > 0 {
-                parts.push(human_size(t.downloaded));
-            }
-            if t.status == TaskStatus::Active {
-                // Prefer the live sample; fall back to the last one for a few
-                // seconds so a single stalled window does not erase the line.
-                let held = t.speed_bps.filter(|&b| b > 0).is_none();
-                let bps = t
-                    .speed_bps
-                    .filter(|&b| b > 0)
-                    .or_else(|| if held { sticky.map(|s| s.bps) } else { None });
-                match bps {
-                    Some(v) => parts.push(format!("{}/s", human_size(v))),
-                    None => parts.push("—".to_string()),
-                }
-                let eta = t.eta_secs.filter(|&e| e > 0).or_else(|| {
-                    if held { sticky.and_then(|s| s.eta) } else { None }
-                });
-                if let Some(e) = eta {
-                    parts.push(format!("{} {}", l(cjk, "剩余", "ETA"), human_eta(e)));
-                }
-            }
-            // A repository is a directory of independently verified files;
-            // saying "server gave no size" there would be both wrong and
-            // alarming. The size appears as soon as the tree API answers.
-            if t.kind == TaskKind::Repo {
-                if total == 0 {
-                    parts.push(l(cjk, "仓库模式：正在解析文件树", "repo mode: resolving file tree").to_string());
-                } else {
-                    parts.push(l(cjk, "仓库模式：逐文件校验", "repo mode: per-file verified").to_string());
-                }
-            } else if total == 0 {
-                // Say why there is no percentage and no ETA, instead of leaving
-                // the user to guess whether the download is broken.
-                parts.push(l(cjk, "源站未提供大小，无法并发与续传", "no size from server: single stream, no resume").to_string());
-            }
-        }
-    }
-    if !parts.is_empty() {
-        ui.add_space(6.0);
-        ui.label(RichText::new(parts.join("  ·  ")).size(12.0).color(p.secondary));
-    }
     (reveal, remove)
 }
 
