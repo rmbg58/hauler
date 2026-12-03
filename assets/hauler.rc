@@ -17,12 +17,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "rmbg58"
       VALUE "FileDescription",  "hauler - agent-native downloader"
-      VALUE "FileVersion",      "0.2.6"
+      VALUE "FileVersion",      "0.2.7"
       VALUE "InternalName",     "hauler"
       VALUE "LegalCopyright",   "MIT License"
       VALUE "OriginalFilename", "hauler.exe"
       VALUE "ProductName",      "hauler"
-      VALUE "ProductVersion",   "0.2.6"
+      VALUE "ProductVersion",   "0.2.7"
     END
   END
   BLOCK "VarFileInfo"

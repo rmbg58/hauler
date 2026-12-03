@@ -28,15 +28,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # --- default build: MCP + CLI + repo. No GUI, no BitTorrent (4.4 MB) ---
-          # This is what an agent needs; it is also what the one-line installer
-          # fetches unless the user asks for the full build.
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            artifact: hauler-macos-arm64
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            artifact: hauler-macos-x86_64
+          # macOS targets live in `build-macos` below: a personal account only
+          # gets one macOS runner at a time, and four matrix jobs here would
+          # leave two queued long enough to be cancelled.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             artifact: hauler-linux-x86_64
@@ -51,14 +45,6 @@ jobs:
           # --- full build: + egui GUI (wgpu) + BitTorrent (~13 MB) ---
           # Same source, same protocol; only the optional features differ. No musl
           # variant: a static GUI needs a display stack that musl images do not ship.
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            artifact: hauler-macos-arm64-full
-            features: --features full
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            artifact: hauler-macos-x86_64-full
-            features: --features full
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             artifact: hauler-linux-x86_64-full
@@ -139,9 +125,49 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/*
 
+  # One job, one macOS runner. Build the four macOS artifacts in sequence so
+  # none of them spends 15 minutes in the runner queue and gets cancelled.
+  build-macos:
+    name: Build macOS artifacts
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+        env:
+          CARGO_NET_RETRY: 10
+
+      - name: Build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for spec in \
+            "aarch64-apple-darwin:hauler-macos-arm64:" \
+            "aarch64-apple-darwin:hauler-macos-arm64-full:--features full" \
+            "x86_64-apple-darwin:hauler-macos-x86_64:" \
+            "x86_64-apple-darwin:hauler-macos-x86_64-full:--features full"
+          do
+            IFS=: read -r target artifact features <<< "$spec"
+            echo "== $artifact"
+            cargo build --release --target "$target" $features
+            cp "target/$target/release/hauler" "dist/$artifact"
+            (cd dist && shasum -a 256 "$artifact" | sed 's/ \*/  /' > "$artifact.sha256")
+          done
+          cat dist/*.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hauler-macos
+          path: dist/*
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:

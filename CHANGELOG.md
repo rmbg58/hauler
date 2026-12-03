@@ -2,7 +2,7 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## 0.2.6 — 2026-12-04
+## 0.2.7 — 2026-12-04
 
 **界面**
 
@@ -24,8 +24,10 @@
 
 **构建**
 
-- Release 工作流现在串行执行：macOS runner 并发额度有限，多个 tag 的构建互相挤占时会有
-  macOS job 排队超时被取消，导致 `Publish GitHub Release` 跳过（v0.2.2 ~ v0.2.5）。
+- Release 工作流重做：个人账号只有 1 个 macOS runner，原先 4 个 macOS job 里总有几个
+  排队 15 分钟后被取消，导致 `Publish GitHub Release` 跳过（v0.2.2 ~ v0.2.6）。
+  现在四个 macOS 产物（arm64/x86_64 × 默认/full）在**同一个 job 内顺序构建**，
+  并给整个工作流加串行锁，避免多个 tag 再次互相挤占。
 
 ## 0.2.5 — 2026-12-03
 
