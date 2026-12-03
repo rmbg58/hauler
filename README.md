@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo-256.png" width="128" alt="hauler">
+</p>
+
 # hauler
 
 **为机器调用而生的下载器。** 纯 Rust 单文件，MCP 与 CLI 双通道，多连接 Range 分片、断点续传、逐文件校验。

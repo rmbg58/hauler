@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="hauler">
+  <title>hauler</title>
+  <defs>
+    <linearGradient id="bg" x1="0.08" y1="0" x2="0.62" y2="1">
+      <stop offset="0" stop-color="#5CB4FF"/>
+      <stop offset="0.5" stop-color="#2E8FFF"/>
+      <stop offset="1" stop-color="#0A4FD0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Three chevrons falling into the tile. The mark is drawn at 92% so the
+       tile keeps a margin; at 100% the bottom chevron crowds the corner.
+       Raster output comes from scripts/make-icons.sh, so edit that script and
+       this file together and never the PNGs. -->
+  <rect width="512" height="512" rx="142" fill="url(#bg)"/>
+  <g transform="translate(256 256) scale(0.92) translate(-256 -256)"
+     fill="none" stroke="#FFFFFF" stroke-width="34"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M170 73 L256 159 L342 73"/>
+    <path d="M170 213 L256 299 L342 213"/>
+    <path d="M170 353 L256 439 L342 353"/>
+  </g>
+</svg>

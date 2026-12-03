@@ -63,6 +63,20 @@ docker run --rm -v "$PWD":/volume -w /volume clux/muslrust:stable \
 
 静态版在没有 glibc 的发行版（Alpine、scratch 容器）上可以直接运行。
 
+## 图标
+
+`assets/logo.svg` 是唯一源文件，其余位图与 `.ico` 都是派生产物，改图形后重新生成：
+
+```bash
+./scripts/make-icons.sh    # 需要 rsvg-convert 与 python3 + Pillow
+```
+
+- `assets/logo-16.svg` 是 16 px 专用版：三道箭头在这个尺寸会糊成一条虚线，所以重画成两道更粗的。
+- `assets/icon-128.rgba` 是裸 RGBA，供 `gui` feature 编译进二进制（避免为了画窗口图标引入 PNG 解码器）。
+- `assets/hauler.rc` + `build.rs` 只对 Windows 目标生效，给 exe 嵌入图标与版本信息。
+
+不要直接编辑 PNG 或 `.ico`，它们会在下一次重建时被覆盖。
+
 ## 发布流程
 
 ```bash

@@ -252,11 +252,24 @@ fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
     });
 }
 
+/// Window/taskbar icon. Stored as raw RGBA rather than PNG so the GUI feature
+/// does not have to pull in an image decoder just to show 128x128 pixels.
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-128.rgba");
+
+fn window_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: ICON_RGBA.to_vec(),
+        width: 128,
+        height: 128,
+    }
+}
+
 pub fn run(work_dir: PathBuf) -> anyhow::Result<()> {
     let app = App::new(work_dir)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("hauler")
+            .with_icon(window_icon())
             .with_inner_size([900.0, 620.0])
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()

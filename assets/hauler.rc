@@ -1,0 +1,32 @@
+#include <winres.h>
+
+1 ICON "hauler.ico"
+
+VS_VERSION_INFO VERSIONINFO
+  FILEVERSION     0,2,1,0
+  PRODUCTVERSION  0,2,1,0
+  FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+  FILEFLAGS       0x0L
+  FILEOS          VOS_NT_WINDOWS32
+  FILETYPE        VFT_APP
+  FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "rmbg58"
+      VALUE "FileDescription",  "hauler - agent-native downloader"
+      VALUE "FileVersion",      "0.2.1"
+      VALUE "InternalName",     "hauler"
+      VALUE "LegalCopyright",   "MIT License"
+      VALUE "OriginalFilename", "hauler.exe"
+      VALUE "ProductName",      "hauler"
+      VALUE "ProductVersion",   "0.2.1"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

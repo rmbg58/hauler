@@ -52,7 +52,11 @@ url = "2"
 librqbit = { version = "9", default-features = false, features = ["rust-tls"], optional = true }
 
 # Optional GUI (feature "gui"): agent scenarios do NOT compile these.
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"], optional = true }
+# "x11"/"wayland" are winit's windowing backends: eframe's defaults enable them,
+# and switching defaults off therefore leaves Linux with no backend at all
+# ("The platform you're compiling for is not supported by winit"). They are
+# no-ops on macOS/Windows, where the backends are target-gated.
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"], optional = true }
 egui = { version = "0.31", optional = true }
 
 [features]
@@ -61,6 +65,11 @@ gui = ["dep:eframe", "dep:egui"]
 bt = ["dep:librqbit"]
 # Everything a desktop user wants; agents only need the default build.
 full = ["gui", "bt"]
+
+# The only platform where the executable itself carries an icon. Target-gated so
+# the other four builds never compile a resource toolchain.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 opt-level = 3

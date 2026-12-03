@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="hauler">
+  <title>hauler — 16 px</title>
+  <defs>
+    <linearGradient id="bg" x1="0.08" y1="0" x2="0.62" y2="1">
+      <stop offset="0" stop-color="#5CB4FF"/>
+      <stop offset="0.5" stop-color="#2E8FFF"/>
+      <stop offset="1" stop-color="#0A4FD0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 16 px only. Three chevrons at this size turn into a dotted line, so the
+       frame is redrawn with two heavier ones: stroke 64 renders at ~2 px, and
+       two bands still read as "falling" without needing the third. -->
+  <rect width="512" height="512" rx="142" fill="url(#bg)"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="64"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M164 126 L256 222 L348 126"/>
+    <path d="M164 286 L256 382 L348 286"/>
+  </g>
+</svg>

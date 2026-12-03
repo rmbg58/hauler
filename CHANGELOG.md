@@ -14,6 +14,16 @@
   SHA-256 校验与 agent 注册流程完全一致。
 - CI 为完整版增加 Linux 图形库构建依赖（xkbcommon / wayland），并给构建任务加 40 分钟超时。
 
+**修复**
+
+- 完整版在 Linux 上编译失败（`The platform you're compiling for is not supported by winit`）：
+  关掉 eframe 默认 feature 时连带丢掉了 `x11` / `wayland` 两个窗口后端，现已显式打开。
+
+**其它**
+
+- 新增项目图标 `assets/logo.svg` 与全套派生位图，GUI 窗口图标与 Windows 可执行文件图标
+  均从此生成（`scripts/make-icons.sh` 可重建）。
+
 ## 0.2.0 — 2026-12-03
 
 一键接入与可靠性加固。
