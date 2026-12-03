@@ -25,6 +25,27 @@ pub fn derive_output(url: &str) -> String {
     }
 }
 
+/// Output name for a URL going through automatic `submit` routing.
+///
+/// A GitHub repository lands as a **directory** of files, so naming it
+/// `photocraft-main.zip` would promise a single archive that is never written.
+pub fn derive_submission_output(url: &str) -> String {
+    if let Some(dir) = repo_dir_name(url) {
+        return dir;
+    }
+    derive_output(url)
+}
+
+/// Directory name for a URL that routes to repo mode.
+pub fn repo_dir_name(url: &str) -> Option<String> {
+    let r = crate::repo::route(url)?;
+    let name = match &r.git_ref {
+        Some(x) if !x.is_empty() => format!("{}-{}", r.repo, x.replace('/', "-")),
+        _ => r.repo.clone(),
+    };
+    if name.is_empty() { None } else { Some(name) }
+}
+
 /// `<repo>-<ref>.<ext>` for the two shapes of GitHub archive URL.
 fn github_archive_name(segs: &[&str]) -> Option<String> {
     // codeload.github.com/<owner>/<repo>/<zip|tar.gz>/refs/<heads|tags>/<ref>
@@ -58,7 +79,7 @@ fn github_archive_name(segs: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::derive_output;
+    use super::{derive_output, derive_submission_output};
 
     #[test]
     fn codeload_zip_uses_repo_and_branch() {
@@ -105,5 +126,25 @@ mod tests {
     #[test]
     fn a_bare_repo_url_falls_back_to_the_repo_name() {
         assert_eq!(derive_output("https://github.com/o/photocraft"), "photocraft");
+    }
+
+    #[test]
+    fn routed_archive_is_named_as_a_directory() {
+        assert_eq!(
+            derive_submission_output("https://codeload.github.com/storytold/photocraft/zip/refs/heads/main"),
+            "photocraft-main"
+        );
+        assert_eq!(
+            derive_submission_output("https://github.com/o/r"),
+            "r"
+        );
+    }
+
+    #[test]
+    fn release_assets_are_not_routed_to_repo_mode() {
+        assert_eq!(
+            derive_submission_output("https://github.com/o/r/releases/download/v1/app.tar.gz"),
+            "app.tar.gz"
+        );
     }
 }

@@ -36,7 +36,12 @@ Plain `curl -O` is still fine for a few KB or a quick probe.
 {{HAULER_BIN}} pause  <task_id>
 {{HAULER_BIN}} start  <task_id>
 
-# A whole GitHub repository, file by file (per-file verified, per-file resume).
+# A whole GitHub repository. Just submit the URL: repository pages, tree URLs,
+# codeload zip/tar links and repo archive URLs are routed to repo mode AUTOMATICALLY.
+# --output is the destination DIRECTORY. Do not ask the user which mode to use.
+{{HAULER_BIN}} submit "https://codeload.github.com/owner/name/zip/refs/heads/main" --output "<dir>" --start
+
+# Only when you need an explicit token, ref or subdirectory override:
 {{HAULER_BIN}} repo "https://github.com/owner/name" "<dir>" --token "$GITHUB_TOKEN"
 
 # Private / gated assets.
@@ -58,7 +63,8 @@ Every command prints one JSON object. The fields that matter:
 | field | meaning |
 |---|---|
 | `ok` / `complete` | `complete` is true only when the engine counted every byte **and** the checksum (if one was given) matched. Trust this, not the file size. |
-| `integrity` | `sha256` (verified), `size` (exact length confirmed), `unverified` (unknown-length stream — the bytes may be truncated) |
+| `integrity` | `sha256` (verified), `git_sha1` (every file in a repo task verified against its git blob id), `size` (exact length confirmed), `unverified` (unknown-length stream — the bytes may be truncated) |
+| `kind` | `http`, `repo` or `torrent`. A `repo` task's `path` is a directory. |
 | `speed_bps`, `eta_secs` | live throughput and estimate; `null` when idle |
 | `error` | human-readable reason when `ok` is false |
 
@@ -68,6 +74,9 @@ re-downloading from zero.
 
 ## Notes
 
+- GitHub repository/archive URLs go through repo mode automatically; GitHub
+  release assets, `raw.githubusercontent.com` files and `blob/...` links stay on
+  the ordinary HTTP path. No `--repo` flag exists and none is needed.
 - `magnet:` links and `.torrent` URLs work, but only in a build with the `bt`
   feature; the default binary answers with a build instruction instead. If a
   torrent task fails with "not compiled into this build", say so rather than

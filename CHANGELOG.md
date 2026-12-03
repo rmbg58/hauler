@@ -2,6 +2,30 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.2.3 — 2026-12-03
+
+**变更**
+
+- **GitHub 仓库链接现在自动走 repo 模式**，`submit` / GUI / MCP `download_submit` 都一样，
+  不需要用户知道或选择 `repo` 命令。识别仓库页、`tree/<ref>/<subdir>`、`archive/...`、
+  codeload zip/tar.gz 与 `git@github.com:` 形式；Release 附件、raw 文件和 `blob/...`
+  单文件仍走普通 HTTP。`--output` 对 repo 任务是**目录**。
+  codeload 的 zip 既没有 `Content-Length` 也不接受 `Range`，16 KB/s 的单流无法靠加连接解决，
+  所以自动路由是唯一有效的加速路径（同一链路 repo 模式实测约 300 KB/s）。
+- repo 任务进入普通 `submit/start/status/wait` 生命周期：状态为 `kind: "repo"`，
+  每秒上报进度与速度，完成后 `integrity` 标为 `git_sha1`（每个文件都按 GitHub tree API
+  给出的 blob id 校验过）。暂停/取消会停止后续文件，且不会被随后返回的后台结果改回 `complete`。
+- GUI 的「删除记录」与「清除已完成」不再直接落盘：先弹窗，默认只删记录；
+  只有当选择「同时删除文件」并二次确认、且列出具体路径后才会删除文件，按 Esc 或取消均不改动。
+  仓库 / 种子这类目录型输出不会被递归删除（目录里可能有用户自己的文件），
+  `remove --delete-file` 现在如实返回实际删除的文件数。
+- GitHub 主机名改为精确匹配，避免 `evilgithub.com` 这类后缀伪装域名被当成 GitHub 源。
+
+**修复**
+
+- GUI 下载速度每秒闪烁：引擎按秒采样，某些窗口内字节增量为 0，界面此前直接删掉整行，
+  导致指标行反复消失、卡片跳动。现在保留最近一次采样最多 3 秒，从未采样时显示 `—`。
+
 ## 0.2.2 — 2026-12-03
 
 **修复**

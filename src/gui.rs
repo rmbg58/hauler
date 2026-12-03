@@ -23,8 +23,8 @@
 //!     to rank mirrors; doing that inside `update()` freezes the window. Every
 //!     network call is spawned onto the tokio runtime.
 use crate::app::App;
-use crate::model::{TaskResult, TaskStatus};
-use crate::naming::derive_output;
+use crate::model::{TaskKind, TaskResult, TaskStatus};
+use crate::naming::derive_submission_output;
 use crate::ratelimit::parse_speed;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
@@ -288,6 +288,21 @@ fn l(cjk: bool, cn: &'static str, en: &'static str) -> &'static str {
     if cjk { cn } else { en }
 }
 
+/// Which records a pending removal would touch.
+#[derive(Clone)]
+enum RemoveTarget {
+    One(String),
+    Finished,
+}
+
+/// Deletion is two-step: removal of the record is the default, and deleting the
+/// downloaded bytes needs its own explicit confirmation listing the paths.
+#[derive(Clone)]
+enum RemoveDialog {
+    Choose { target: RemoveTarget },
+    ConfirmFiles { target: RemoveTarget },
+}
+
 struct DownloadGui {
     app: Arc<App>,
     rt: tokio::runtime::Handle,
@@ -305,6 +320,15 @@ struct DownloadGui {
     status: Arc<Mutex<String>>,
     busy: Arc<Mutex<bool>>,
     last_refresh: std::time::Instant,
+    /// Last non-zero throughput per task, with the time it was seen.
+    ///
+    /// The engine samples throughput once a second; a peer that stalls for part
+    /// of a window yields 0 bps, and dropping the text on that sample made the
+    /// metrics line blink and the row reflow. Holding the last value for a few
+    /// seconds keeps the line stable without inventing throughput.
+    speed_memo: std::collections::HashMap<String, StickySpeed>,
+    /// Set by the remove buttons; never act on a delete without this dialog.
+    pending_remove: Option<RemoveDialog>,
     /// Debug-build only: `HAULER_SNAPSHOT=/path.png` draws a few frames, dumps
     /// the framebuffer and exits. Reading the framebuffer through the renderer
     /// rather than the window server means documentation screenshots do not
@@ -336,6 +360,8 @@ impl DownloadGui {
             status: Arc::new(Mutex::new(String::new())),
             busy: Arc::new(Mutex::new(false)),
             last_refresh: std::time::Instant::now() - Duration::from_secs(1),
+            speed_memo: std::collections::HashMap::new(),
+            pending_remove: None,
             #[cfg(debug_assertions)]
             snapshot: std::env::var("HAULER_SNAPSHOT").ok().map(|p| (PathBuf::from(p), 0)),
         };
@@ -356,6 +382,20 @@ impl DownloadGui {
             self.tasks = tasks;
             // In-progress work floats to the top; finished work settles below.
             self.tasks.sort_by(|a, b| status_rank(&a.status).cmp(&status_rank(&b.status)));
+
+            let now = std::time::Instant::now();
+            for t in &self.tasks {
+                if let Some(bps) = t.speed_bps.filter(|&b| b > 0) {
+                    self.speed_memo.insert(
+                        t.task_id.clone(),
+                        StickySpeed { bps, eta: t.eta_secs, at: now },
+                    );
+                }
+            }
+            // Three seconds: long enough to bridge a stalled sample, short
+            // enough that a genuinely stopped task stops claiming a rate.
+            self.speed_memo
+                .retain(|_, s| now.duration_since(s.at) < Duration::from_secs(3));
             tracing::debug!(
                 tasks = self.tasks.len(),
                 bytes = self.tasks.iter().map(|t| t.downloaded).sum::<u64>(),
@@ -389,7 +429,7 @@ impl DownloadGui {
         }
         // Infer an output name from the URL so the common case needs one field,
         // not two. The user can still override it under 高级选项.
-        let out = if out.is_empty() { derive_output(&url) } else { out };
+        let out = if out.is_empty() { derive_submission_output(&url) } else { out };
         if out.is_empty() {
             self.set_status(l(
                 cjk,
@@ -465,18 +505,21 @@ impl DownloadGui {
         self.token_input.clear();
     }
 
-    /// Delete one task record (files stay). Same local-state path as pause and
-    /// cancel: it is a file write, not a network call, so blocking is fine.
-    fn remove_task(&mut self, id: String) {
+    /// Delete task records. `delete_file` is never implied by clicking a remove
+    /// button: the dialog sets it explicitly after a second confirmation.
+    /// Same local-state path as pause and cancel - a file write, not a network
+    /// call - so blocking here is fine.
+    fn remove_task(&mut self, id: String, delete_file: bool) {
         let app = self.app.clone();
-        match self.rt.block_on(app.remove(&[id], false, false)) {
+        match self.rt.block_on(app.remove(&[id], false, delete_file)) {
             Ok(v) => {
                 let n = v["removed"].as_u64().unwrap_or(0);
+                let d = v["deleted_files"].as_u64().unwrap_or(0);
                 self.selected = None;
                 let msg = if self.cjk {
-                    format!("已删除 {} 条记录", n)
+                    format!("已删除 {} 条记录，删除 {} 个文件", n, d)
                 } else {
-                    format!("Removed {} record(s)", n)
+                    format!("Removed {} record(s), deleted {} file(s)", n, d)
                 };
                 self.set_status(msg);
             }
@@ -486,22 +529,187 @@ impl DownloadGui {
     }
 
     /// Delete every terminal record in one go, which is what "清理" usually means.
-    fn clear_finished(&mut self) {
+    fn clear_finished(&mut self, delete_file: bool) {
         let app = self.app.clone();
-        match self.rt.block_on(app.remove(&[], true, false)) {
+        match self.rt.block_on(app.remove(&[], true, delete_file)) {
             Ok(v) => {
                 let n = v["removed"].as_u64().unwrap_or(0);
+                let d = v["deleted_files"].as_u64().unwrap_or(0);
                 self.selected = None;
                 let msg = if self.cjk {
-                    format!("已清除 {} 条已完成记录", n)
+                    format!("已清除 {} 条已完成记录，删除 {} 个文件", n, d)
                 } else {
-                    format!("Cleared {} finished record(s)", n)
+                    format!("Cleared {} finished record(s), deleted {} file(s)", n, d)
                 };
                 self.set_status(msg);
             }
             Err(e) => self.set_status(e.to_string()),
         }
         self.refresh();
+    }
+
+    /// Only regular files can be offered for deletion. Repository and torrent
+    /// tasks write a directory, which the engine deliberately never removes
+    /// recursively (it may hold files the user put there).
+    fn removable_files(&self, target: &RemoveTarget) -> Vec<String> {
+        let tasks: Vec<&TaskResult> = match target {
+            RemoveTarget::One(id) => self.tasks.iter().filter(|t| &t.task_id == id).collect(),
+            RemoveTarget::Finished => self.tasks.iter().filter(|t| t.status.is_terminal()).collect(),
+        };
+        tasks
+            .iter()
+            .filter(|t| std::fs::metadata(&t.path).map(|m| m.is_file()).unwrap_or(false))
+            .map(|t| t.path.clone())
+            .collect()
+    }
+
+    /// The confirmation step. Nothing is deleted until the user makes an
+    /// explicit choice, and "records only" is the safe default button.
+    fn draw_remove_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.pending_remove.clone() else { return };
+        let target = match &dialog {
+            RemoveDialog::Choose { target } | RemoveDialog::ConfirmFiles { target } => target.clone(),
+        };
+        let files = self.removable_files(&target);
+        let p = self.p.clone();
+        let cjk = self.cjk;
+
+        enum Action {
+            Close,
+            Show(RemoveDialog),
+            Apply(RemoveTarget, bool),
+        }
+        let mut action: Option<Action> = None;
+
+        egui::Modal::new(egui::Id::new("hauler-remove-confirm")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(
+                RichText::new(l(cjk, "删除记录", "Remove records"))
+                    .size(16.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(10.0);
+
+            match &dialog {
+                RemoveDialog::Choose { .. } => {
+                    let intro = match &target {
+                        RemoveTarget::One(_) => l(
+                            cjk,
+                            "只删除这条任务记录，已下载的文件默认保留在磁盘上。",
+                            "Only this task record is removed. The downloaded file stays on disk by default.",
+                        ),
+                        RemoveTarget::Finished => l(
+                            cjk,
+                            "只删除已结束任务的记录，已下载的文件默认保留在磁盘上。",
+                            "Only finished task records are removed. Downloaded files stay on disk by default.",
+                        ),
+                    };
+                    ui.label(RichText::new(intro).size(12.5).color(p.secondary));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(l(
+                            cjk,
+                            "要一并删除已下载的文件吗？删除后无法恢复。",
+                            "Also delete the downloaded files? This cannot be undone.",
+                        ))
+                        .size(12.5)
+                        .color(p.text),
+                    );
+                    if files.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(l(
+                                cjk,
+                                "没有可删除的文件（目录型任务的文件始终保留）。",
+                                "No deletable files (directory outputs are always kept).",
+                            ))
+                            .size(11.5)
+                            .color(p.tertiary),
+                        );
+                    }
+                }
+                RemoveDialog::ConfirmFiles { .. } => {
+                    ui.label(
+                        RichText::new(l(
+                            cjk,
+                            "将永久删除以下文件，无法恢复：",
+                            "These files will be permanently deleted:",
+                        ))
+                        .size(12.5)
+                        .color(p.red),
+                    );
+                    ui.add_space(4.0);
+                    for path in files.iter().take(5) {
+                        ui.add(egui::Label::new(RichText::new(path).size(11.5).color(p.secondary)).truncate());
+                    }
+                    if files.len() > 5 {
+                        ui.label(
+                            RichText::new(format!("… +{}", files.len() - 5))
+                                .size(11.5)
+                                .color(p.tertiary),
+                        );
+                    }
+                }
+            }
+
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if ui.button(l(cjk, "取消", "Cancel")).clicked() {
+                    action = Some(Action::Close);
+                }
+                match &dialog {
+                    RemoveDialog::Choose { .. } => {
+                        // The safe choice is also the primary and first action.
+                        if primary_button(ui, &p, l(cjk, "只删记录", "Records only"), true).clicked() {
+                            action = Some(Action::Apply(target.clone(), false));
+                        }
+                        if !files.is_empty()
+                            && ui
+                                .add(egui::Button::new(
+                                    RichText::new(l(cjk, "同时删除文件…", "Also delete files…")).color(p.red),
+                                ))
+                                .clicked()
+                        {
+                            action = Some(Action::Show(RemoveDialog::ConfirmFiles {
+                                target: target.clone(),
+                            }));
+                        }
+                    }
+                    RemoveDialog::ConfirmFiles { .. } => {
+                        if ui.button(l(cjk, "返回", "Back")).clicked() {
+                            action = Some(Action::Show(RemoveDialog::Choose {
+                                target: target.clone(),
+                            }));
+                        }
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new(l(cjk, "确认删除文件", "Delete files")).color(p.red),
+                            ))
+                            .clicked()
+                        {
+                            action = Some(Action::Apply(target.clone(), true));
+                        }
+                    }
+                }
+            });
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = Some(Action::Close);
+        }
+        match action {
+            Some(Action::Close) => self.pending_remove = None,
+            Some(Action::Show(d)) => self.pending_remove = Some(d),
+            Some(Action::Apply(t, delete_file)) => {
+                self.pending_remove = None;
+                match t {
+                    RemoveTarget::One(id) => self.remove_task(id, delete_file),
+                    RemoveTarget::Finished => self.clear_finished(delete_file),
+                }
+            }
+            None => {}
+        }
     }
 
     fn action_on_selected(&mut self, action: &str) {
@@ -672,8 +880,8 @@ fn stat_row(
             .frame(false);
             if ui.add(b).on_hover_text(l(
                 cjk,
-                "删除已完成、已失败、已取消的任务记录（不删除文件）",
-                "Remove finished, failed and canceled records (files are kept)",
+                "删除已完成、已失败、已取消的任务记录（文件默认保留，可确认后一并删除）",
+                "Remove finished, failed and canceled records (files kept by default; optional confirmation to delete)",
             )).clicked()
             {
                 clear = true;
@@ -939,12 +1147,14 @@ impl eframe::App for DownloadGui {
                                 .button(l(cjk, "删除记录", "Remove"))
                                 .on_hover_text(l(
                                     cjk,
-                                    "删除这条任务记录，已下载的文件保留",
-                                    "Remove this record; the downloaded file is kept",
+                                    "删除这条任务记录；文件默认保留，弹窗中可确认一并删除",
+                                    "Remove this record; files are kept by default, with a confirm step to delete them",
                                 ))
                                 .clicked()
                         {
-                            self.remove_task(t.task_id.clone());
+                            self.pending_remove = Some(RemoveDialog::Choose {
+                                target: RemoveTarget::One(t.task_id.clone()),
+                            });
                         }
                         if matches!(st, TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending) {
                             if ui.button(l(cjk, "取消", "Cancel")).clicked() {
@@ -1036,7 +1246,9 @@ impl eframe::App for DownloadGui {
                             });
                         });
                         if clear {
-                            self.clear_finished();
+                            self.pending_remove = Some(RemoveDialog::Choose {
+                                target: RemoveTarget::Finished,
+                            });
                         }
                         ui.add_space(6.0);
 
@@ -1071,7 +1283,7 @@ impl eframe::App for DownloadGui {
                                         .inner_margin(Margin::symmetric(16, 13))
                                         .show(ui, |ui| {
                                             ui.set_width(width - 32.0);
-                                            task_card_body(ui, t, &p, cjk);
+                                            task_card_body(ui, t, &p, cjk, self.speed_memo.get(&t.task_id));
                                         });
                                     card_rect = frame.response.rect;
                                 });
@@ -1114,7 +1326,23 @@ impl eframe::App for DownloadGui {
                         ui.add_space(8.0);
                     });
             });
+
+        self.draw_remove_dialog(ctx);
     }
+}
+
+/// Last throughput sample seen for a task, held briefly across stalls.
+///
+/// The engine samples bytes once per second. When a peer stalls for a slice of
+/// that window the delta is exactly zero, so `speed_bps` legitimately reports 0
+/// — and simply dropping the string made the metrics line blink once a second
+/// and the card reflow under the cursor. Holding the previous value for a few
+/// seconds is honest (it is still the rate we last measured) and makes the row
+/// stop jumping; the TTL keeps a genuinely dead task from claiming a rate.
+struct StickySpeed {
+    bps: u64,
+    eta: Option<u64>,
+    at: std::time::Instant,
 }
 
 /// One task row: name + state, a thin bar while it is in motion, then a single
@@ -1124,7 +1352,13 @@ impl eframe::App for DownloadGui {
 /// full-width saturated rule, and four of them drown out the one card that is
 /// still moving. Progress belongs only where progress exists; a finished task is
 /// summarised by its size and its verification result.
-fn task_card_body(ui: &mut egui::Ui, t: &TaskResult, p: &Palette, cjk: bool) {
+fn task_card_body(
+    ui: &mut egui::Ui,
+    t: &TaskResult,
+    p: &Palette,
+    cjk: bool,
+    sticky: Option<&StickySpeed>,
+) {
     let total = t.total_len.unwrap_or(0);
     let progress = if total > 0 {
         (t.downloaded as f32 / total as f32).clamp(0.0, 1.0)
@@ -1194,7 +1428,9 @@ fn task_card_body(ui: &mut egui::Ui, t: &TaskResult, p: &Palette, cjk: bool) {
         }
         TaskStatus::Complete => {
             parts.push(human_size(t.downloaded));
-            if t.sha256_verified == Some(true) {
+            if t.kind == TaskKind::Repo {
+                parts.push(l(cjk, "逐文件校验通过", "all files verified").to_string());
+            } else if t.sha256_verified == Some(true) {
                 parts.push(l(cjk, "校验通过", "verified").to_string());
             } else if t.integrity == "unverified" {
                 parts.push(l(cjk, "完整性未验证", "not verified").to_string());
@@ -1207,16 +1443,36 @@ fn task_card_body(ui: &mut egui::Ui, t: &TaskResult, p: &Palette, cjk: bool) {
                 parts.push(human_size(t.downloaded));
             }
             if t.status == TaskStatus::Active {
-                if let Some(bps) = t.speed_bps.filter(|&b| b > 0) {
-                    parts.push(format!("{}/s", human_size(bps)));
+                // Prefer the live sample; fall back to the last one for a few
+                // seconds so a single stalled window does not erase the line.
+                let held = t.speed_bps.filter(|&b| b > 0).is_none();
+                let bps = t
+                    .speed_bps
+                    .filter(|&b| b > 0)
+                    .or_else(|| if held { sticky.map(|s| s.bps) } else { None });
+                match bps {
+                    Some(v) => parts.push(format!("{}/s", human_size(v))),
+                    None => parts.push("—".to_string()),
                 }
-                if let Some(eta) = t.eta_secs.filter(|&e| e > 0) {
-                    parts.push(format!("{} {}", l(cjk, "剩余", "ETA"), human_eta(eta)));
+                let eta = t.eta_secs.filter(|&e| e > 0).or_else(|| {
+                    if held { sticky.and_then(|s| s.eta) } else { None }
+                });
+                if let Some(e) = eta {
+                    parts.push(format!("{} {}", l(cjk, "剩余", "ETA"), human_eta(e)));
                 }
             }
-            // Say why there is no percentage and no ETA, instead of leaving the
-            // user to guess whether the download is broken.
-            if total == 0 {
+            // A repository is a directory of independently verified files;
+            // saying "server gave no size" there would be both wrong and
+            // alarming. The size appears as soon as the tree API answers.
+            if t.kind == TaskKind::Repo {
+                if total == 0 {
+                    parts.push(l(cjk, "仓库模式：正在解析文件树", "repo mode: resolving file tree").to_string());
+                } else {
+                    parts.push(l(cjk, "仓库模式：逐文件校验", "repo mode: per-file verified").to_string());
+                }
+            } else if total == 0 {
+                // Say why there is no percentage and no ETA, instead of leaving
+                // the user to guess whether the download is broken.
                 parts.push(l(cjk, "源站未提供大小，无法并发与续传", "no size from server: single stream, no resume").to_string());
             }
         }

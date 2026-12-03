@@ -44,6 +44,13 @@ pub enum TaskKind {
     Http,
     /// BitTorrent / magnet link (requires the `bt` feature).
     Torrent,
+    /// A GitHub repository or repository archive, downloaded file-by-file.
+    ///
+    /// Submitted through the ordinary `submit` path (CLI/MCP/GUI): the URL is
+    /// recognised as a repository before any HEAD/Range probing, because a
+    /// codeload ZIP is a single close-delimited stream with no Content-Length
+    /// and no Range support. `output` is a directory, not a file.
+    Repo,
 }
 
 /// Persistent metadata for one task (stored in <dir>/tasks.json).
@@ -147,7 +154,8 @@ pub struct TaskResult {
     pub eta_secs: Option<u64>,
     pub path: String,
     pub sha256_verified: Option<bool>,
-    /// How completeness was established: "sha256" | "size" | "unverified".
+    /// How completeness was established: "sha256" | "size" | "git_sha1" | "unverified".
+    /// "git_sha1" means every file was checked against its git blob id.
     /// "unverified" means an unknown-length stream ended - it may be truncated.
     pub integrity: String,
     pub error: Option<String>,
@@ -178,6 +186,13 @@ impl TaskResult {
 /// Classify how trustworthy a completed task is. Agents should treat
 /// `integrity == "unverified"` as "downloaded, but check it yourself".
 fn integrity_of(meta: &TaskMeta) -> String {
+    // Every blob in a finished repo task has already been checked against the
+    // sha1 published by GitHub's tree API, before being renamed into place.
+    // Calling that "unverified" would tell agents to re-check files that were
+    // verified more strictly than a plain size check.
+    if meta.kind == TaskKind::Repo && meta.status == TaskStatus::Complete {
+        return "git_sha1".to_string();
+    }
     if meta.checksum_passed == Some(true) {
         return "sha256".to_string();
     }

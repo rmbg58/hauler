@@ -317,6 +317,7 @@ impl Cli {
                         token,
                         max_speed: cap,
                         state_dir: work_dir.clone(),
+                        ..Default::default()
                     },
                 )
                 .await?;

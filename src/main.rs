@@ -8,9 +8,13 @@ mod install;
 pub mod mirrors;
 mod mcp_server;
 mod model;
+// Only the GUI needs a default output name; CLI/MCP callers always pass one.
+// Kept in every build so its URL-naming rules remain under test.
+#[allow(dead_code)]
 mod naming;
 mod ratelimit;
 mod repo;
+mod repo_task;
 
 use clap::Parser;
 

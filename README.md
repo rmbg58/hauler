@@ -142,7 +142,7 @@ hauler submit "https://example.com/model.gguf" --output ~/models/model.gguf --sh
 ```
 
 字段含义：`complete` 只有在每个分片都到齐（且校验通过）时为真；`integrity` 说明完成是怎么被证明的
-（`sha256` / `size` / `unverified`）；`sha256_verified` 只在提供了 `--sha256` 时非空。
+（`sha256` / `size` / `git_sha1` / `unverified`）；`sha256_verified` 只在提供了 `--sha256` 时非空。
 **不要把"文件非空"当成成功**，看 `complete` 与 `integrity`。
 
 `submit` 立刻返回 `task_id`；`--start` 会让它跑完并返回最终结果。也可以分步做，这在 agent 场景里更有用 ——
@@ -169,10 +169,17 @@ hauler submit "<url>" --output <path> -H "X-Api-Key: ..." -H "Cookie: ..." --sta
 hauler submit "<url>" --output <path> --max-speed 5M --start
 ```
 
-拉一个 GitHub 仓库（不是 zip）：
+拉 GitHub 仓库**不需要选择模式**：把仓库页、`tree` 子目录或 codeload zip 链接原样交给 `submit`，
+它会自动走逐文件的 repo 模式，`--output` 是接收文件的目录：
 
 ```bash
-hauler repo "https://github.com/owner/name" ./name --token "$GITHUB_TOKEN"
+hauler submit "https://codeload.github.com/owner/name/zip/refs/heads/main" --output ./name --start
+```
+
+需要私有仓库的 token、指定 ref 或只要某个子目录时，再用显式命令：
+
+```bash
+hauler repo "https://github.com/owner/name" ./name --token "$GITHUB_TOKEN" --subdir src
 ```
 
 ---
@@ -271,7 +278,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | 有多个镜像 | 并行 HEAD 探测按延迟排序，不同分片可同时来自不同镜像；原站永远是最后回退 |
 | 私有资源 / 受限模型 | `--bearer` 或 `-H` 注入请求头；凭据随任务持久化，续传时无需重传 |
 | 需要限制带宽 | `--max-speed` 是进程级总量上限（令牌桶），不是每连接限速 |
-| GitHub 仓库 | `hauler repo` 逐文件下载，每文件独立校验、独立续传、blob 级去重 |
+| GitHub 仓库 | `submit` 自动识别仓库页 / `tree` / codeload 归档并路由到 repo 模式（GUI 同理），每文件独立校验、独立续传、blob 级去重 |
 | 磁力 / `.torrent` | 需 `--features bt` 构建；未编译时给出明确的构建指令而不是静默失败 |
 | 多个进程同时写状态 | 状态文件按序列号合并而不是整体覆盖，见下文 |
 | 恶意路径（`repo` 模式） | 拒绝绝对路径、`..`、空名与 NUL，压缩包无法写到目标目录之外 |
@@ -297,6 +304,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | `integrity` | 含义 | 可信度 |
 |---|---|---|
 | `sha256` | 提供了 `--sha256`，且校验通过 | 最强：字节内容被证明 |
+| `git_sha1` | 仓库模式：每个文件都对照 GitHub tree API 给出的 blob id 校验过 | 强：逐文件字节内容被证明 |
 | `size` | 服务器声明了长度，全部字节到齐 | 强：长度精确，内容未证明 |
 | `unverified` | 未知长度的流式下载 | **弱**：截断与正常结束无法区分 |
 
@@ -339,7 +347,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 ## 仓库模式 `hauler repo`
 
 zip 包是**一条** close-delimited 流，在国际链路被压扁时有三个死穴：并发无效、断了不能续、截断了还看不出来。
-`repo` 换掉整条数据通路：
+`repo` 换掉整条数据通路。提交 GitHub 仓库链接时这是**默认路径**，不需要用户知道这个命令的存在：
 
 ```
 GitHub API /git/trees?recursive=1   →  1665 个 blob 的 path + sha + size
@@ -423,7 +431,8 @@ HAULER_THEME=dark hauler gui
 
 - 无法突破物理带宽、服务端按 IP 总量限速、传播时延下限。声称能突破的工具都是在别处动了手脚。
 - `codeload.github.com` 的动态 zip **没有 `Content-Length` 也不支持 Range**，任何下载器都只能单线程，
-  镜像也只能有限缓解。拉 GitHub 仓库请用 `hauler repo`。
+  镜像也只能有限缓解；所以 `submit` 遇到 GitHub 仓库/归档链接会自动改用 repo 模式。
+  Release 附件、raw 文件和 `blob/...` 单文件仍是普通 HTTP 下载。
 - `repo` 模式未鉴权时 API 限额 60 次/小时（一次完整下载只需 2 次调用）；传 `--token` 或设
   `GITHUB_TOKEN` 可提到 5000/h。分支名带 `/` 时用 `--ref feat/x` 显式指定。
   git-lfs 指针文件会明确报错，submodule 会计入统计但不会下载。
@@ -482,6 +491,7 @@ cargo test --release      # 52 项测试
 src/
   engine.rs      分片调度、Range 下载、断点续传、完成判定
   repo.rs        GitHub tree API + 逐文件并行下载与校验
+  repo_task.rs   把 repo 传输接入 submit/start/status 任务生命周期
   install.rs     一键注册到各类 agent
   mcp_server.rs  MCP stdio 服务（9 个工具）
   cli.rs         命令行与 JSON 输出

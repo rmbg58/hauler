@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -107,7 +107,7 @@ pub fn parse_github_url(raw: &str) -> Result<RepoRef> {
     let with_scheme = if s.contains("://") { s.to_string() } else { format!("https://{}", s) };
     let url = url::Url::parse(&with_scheme).with_context(|| format!("invalid URL: {}", raw))?;
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    if !host.ends_with("github.com") && host != "github.com" {
+    if !is_github_host(&host) {
         bail!("not a GitHub host: {} (expected github.com or codeload.github.com)", host);
     }
 
@@ -148,6 +148,94 @@ pub fn parse_github_url(raw: &str) -> Result<RepoRef> {
     }
 
     parse_owner_repo(&format!("{}/{}", owner, repo), None, None)
+}
+
+fn is_github_host(host: &str) -> bool {
+    // Exact match, not `ends_with("github.com")`: that would also accept
+    // `evilgithub.com`, which would then be handed a GitHub token as a bearer.
+    matches!(host, "github.com" | "www.github.com" | "codeload.github.com")
+}
+
+/// Decide whether an ordinary submitted URL should be routed to repo mode.
+///
+/// This is deliberately much stricter than `parse_github_url`: that function is
+/// the CLI's explicit `repo` command and accepts any `github.com/o/r/...` path,
+/// but automatic routing must not swallow ordinary files hosted on GitHub.
+/// Release assets, `raw.githubusercontent.com`, single `blob/...` files and
+/// arbitrary project pages stay on the HTTP path.
+///
+/// Returns `None` for anything that is not unambiguously a repository or a
+/// repository archive.
+pub fn route(raw: &str) -> Option<RepoRef> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("git@github.com:") {
+        return parse_owner_repo(rest, None, None).ok();
+    }
+    let with_scheme = if s.contains("://") { s.to_string() } else { format!("https://{}", s) };
+    let url = url::Url::parse(&with_scheme).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !is_github_host(&host) {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|x| !x.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    let owner = segs[0];
+    let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let make = |git_ref: Option<String>, subdir: Option<String>| RepoRef {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        git_ref,
+        subdir,
+    };
+
+    if host == "codeload.github.com" {
+        // /o/r/zip/refs/heads/<ref...>  or  /o/r/tar.gz/<sha>
+        if !matches!(segs.get(2).copied(), Some("zip" | "tar" | "tar.gz")) {
+            return None;
+        }
+        let git_ref = if let Some(pos) = segs.iter().position(|x| *x == "refs") {
+            segs.get(pos + 2).map(|x| x.to_string())
+        } else {
+            segs.get(3).map(|x| x.to_string())
+        };
+        return Some(make(git_ref, None));
+    }
+
+    match segs.get(2).copied() {
+        // A bare repository URL: default branch, whole tree.
+        None => Some(make(None, None)),
+        Some("tree") => {
+            let git_ref = segs.get(3)?.to_string();
+            let subdir = if segs.len() > 4 { Some(segs[4..].join("/")) } else { None };
+            Some(make(Some(git_ref), subdir))
+        }
+        Some("archive") => {
+            // .../archive/refs/heads/main.zip  or  .../archive/main.tar.gz
+            let tail = segs[3..].join("/");
+            let tail = tail
+                .strip_suffix(".tar.gz")
+                .or_else(|| tail.strip_suffix(".zip"))
+                .or_else(|| tail.strip_suffix(".tar"))?;
+            let git_ref = tail
+                .strip_prefix("refs/heads/")
+                .or_else(|| tail.strip_prefix("refs/tags/"))
+                .unwrap_or(tail);
+            if git_ref.is_empty() {
+                return None;
+            }
+            Some(make(Some(git_ref.to_string()), None))
+        }
+        // releases / blob / issues / pull / wiki / ... are ordinary HTTP files.
+        _ => None,
+    }
 }
 
 fn parse_owner_repo(path: &str, git_ref: Option<String>, subdir: Option<String>) -> Result<RepoRef> {
@@ -207,13 +295,37 @@ pub struct Blob {
 
 // -------------------------------------------------------------------- options
 
-#[derive(Debug, Clone)]
+/// Live counters for a running repo download.
+///
+/// The engine's `wait`/GUI need progress in the same task model as an HTTP
+/// transfer, but `download_repo` drives thousands of independent files. Polling
+/// these atomics once a second and reporting through `Engine::report_progress`
+/// bridges the two without coupling the file-level downloader to the task store.
+#[derive(Debug, Default)]
+pub struct RepoProgress {
+    /// Bytes accounted for on disk (present + linked), drives the progress bar.
+    pub bytes: AtomicU64,
+    /// Bytes actually pulled over the network in this run.
+    pub net: AtomicU64,
+    pub files_done: AtomicU64,
+    pub files_total: AtomicU64,
+    pub files_failed: AtomicU64,
+    /// Total bytes in the resolved tree; 0 until the tree API answers.
+    pub bytes_total: AtomicU64,
+}
+
+#[derive(Clone)]
 pub struct RepoOptions {
     pub concurrency: usize,
     pub token: Option<String>,
     pub max_speed: u64,
     /// Namespace for checkpoint files, so two repos can share a dest dir.
     pub state_dir: PathBuf,
+    /// Shared with the caller so it can report progress while we run.
+    pub progress: Arc<RepoProgress>,
+    /// Set by the caller when the task is paused/cancelled. Checked between
+    /// files so a stop request does not queue up another thousand downloads.
+    pub stop: Arc<AtomicBool>,
 }
 
 impl Default for RepoOptions {
@@ -223,6 +335,8 @@ impl Default for RepoOptions {
             token: None,
             max_speed: 0,
             state_dir: PathBuf::from("./downloads"),
+            progress: Arc::new(RepoProgress::default()),
+            stop: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -253,6 +367,9 @@ pub struct RepoOutcome {
     pub bytes_saved_by_dedup: u64,
     pub elapsed_secs: f64,
     pub speed_bps: u64,
+    /// `owner/repo@ref` this outcome came from, for callers that routed here
+    /// from an arbitrary submitted URL (the task itself keeps the original URL).
+    pub source: String,
 }
 
 // ---------------------------------------------------------------- hash helpers
@@ -465,14 +582,6 @@ impl GhClient {
 
 // ------------------------------------------------------------------ the driver
 
-struct Progress {
-    /// Bytes accounted for (present on disk + linked), drives the progress line.
-    bytes: AtomicU64,
-    /// Bytes actually pulled over the network in this run.
-    net: AtomicU64,
-    files_done: AtomicU64,
-}
-
 pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) -> Result<RepoOutcome> {
     if opts.concurrency == 0 {
         bail!("concurrency must be >= 1");
@@ -503,11 +612,9 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
         info!(max_speed = opts.max_speed, "aggregate rate limit active");
     }
 
-    let progress = Arc::new(Progress {
-        bytes: AtomicU64::new(0),
-        net: AtomicU64::new(0),
-        files_done: AtomicU64::new(0),
-    });
+    let progress = opts.progress.clone();
+    progress.files_total.store(files_total as u64, Ordering::Relaxed);
+    progress.bytes_total.store(total_bytes, Ordering::Relaxed);
     let ticker = {
         let p = progress.clone();
         tokio::spawn(async move {
@@ -549,8 +656,9 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
         let dest = dest_arc.clone();
         let slots = slots.clone();
         let commit = commit.clone();
+        let stop = opts.stop.clone();
         async move {
-            let r = handle_file(&gh, &repo_ref, &commit, &blob, &dest, &limiter, progress.clone(), &slots).await;
+            let r = handle_file(&gh, &repo_ref, &commit, &blob, &dest, &limiter, progress.clone(), &slots, &stop).await;
             progress.files_done.fetch_add(1, Ordering::Relaxed);
             r
         }
@@ -575,6 +683,7 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
     }
 
     let bytes_network = progress.net.load(Ordering::Relaxed);
+    progress.files_failed.store(outcome_files_failed.len() as u64, Ordering::Relaxed);
 
     let elapsed = started.elapsed().as_secs_f64();
     let ok = outcome_files_failed.is_empty();
@@ -595,6 +704,7 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
         bytes_saved_by_dedup: counters.bytes_saved,
         elapsed_secs: (elapsed * 100.0).round() / 100.0,
         speed_bps: if elapsed > 0.0 { (bytes_network as f64 / elapsed) as u64 } else { 0 },
+        source: repo_ref.display(),
     };
     info!(
         files = out.files_total,
@@ -661,12 +771,16 @@ async fn handle_file(
     blob: &Blob,
     dest: &Path,
     limiter: &Limiter,
-    progress: Arc<Progress>,
+    progress: Arc<RepoProgress>,
     slots: &std::sync::Mutex<HashMap<String, Arc<Mutex<Option<PathBuf>>>>>,
+    stop: &AtomicBool,
 ) -> FileResult {
     let target = dest.join(&blob.rel);
     let fail = |e: String| FileResult { path: blob.path.clone(), bytes: 0, outcome: Err(e) };
 
+    if stop.load(Ordering::Relaxed) {
+        return fail("stopped: task is no longer active".into());
+    }
     if let Err(e) = check_rel_path(&blob.rel) {
         return fail(format!("{}", e));
     }
@@ -756,7 +870,7 @@ async fn fetch_one(
     target: &Path,
     blob: &Blob,
     limiter: &Limiter,
-    progress: &Progress,
+    progress: &RepoProgress,
 ) -> Result<()> {
     let part = target.with_file_name(format!(
         "{}{}",
@@ -863,7 +977,7 @@ async fn fetch_chunked(
     target: &Path,
     blob: &Blob,
     limiter: &Limiter,
-    progress: Arc<Progress>,
+    progress: Arc<RepoProgress>,
 ) -> Result<()> {
     let parts = (((blob.size + CHUNK_UNIT - 1) / CHUNK_UNIT) as usize)
         .clamp(2, MAX_INTRA_FILE_CHUNKS);
@@ -967,7 +1081,7 @@ async fn fetch_range(
     start: u64,
     end: u64,
     limiter: &Limiter,
-    progress: &Progress,
+    progress: &RepoProgress,
 ) -> Result<()> {
     let want_total = end - start + 1;
     let mut have = tokio::fs::metadata(tmp).await.map(|m| m.len()).unwrap_or(0);
@@ -1095,6 +1209,49 @@ mod tests {
     #[test]
     fn rejects_non_github_host() {
         assert!(parse_github_url("https://gitlab.com/o/r").is_err());
+        assert!(parse_github_url("https://evilgithub.com/o/r").is_err());
+    }
+
+    #[test]
+    fn routes_every_repository_shape() {
+        let cases = [
+            ("https://github.com/o/r", None, None),
+            ("github.com/o/r.git", None, None),
+            ("https://github.com/o/r/tree/main", Some("main"), None),
+            ("https://github.com/o/r/tree/main/src/app", Some("main"), Some("src/app")),
+            ("https://github.com/o/r/archive/refs/heads/main.zip", Some("main"), None),
+            ("https://github.com/o/r/archive/refs/tags/v1.2.3.tar.gz", Some("v1.2.3"), None),
+            ("https://codeload.github.com/o/r/zip/refs/heads/main", Some("main"), None),
+            ("https://codeload.github.com/o/r/tar.gz/refs/tags/v2", Some("v2"), None),
+            ("git@github.com:o/r.git", None, None),
+        ];
+        for (url, git_ref, subdir) in cases {
+            let r = route(url).unwrap_or_else(|| panic!("{} should route", url));
+            assert_eq!((r.owner.as_str(), r.repo.as_str()), ("o", "r"), "{}", url);
+            assert_eq!(r.git_ref.as_deref(), git_ref, "{}", url);
+            assert_eq!(r.subdir.as_deref(), subdir, "{}", url);
+        }
+    }
+
+    #[test]
+    fn does_not_route_ordinary_github_files() {
+        for url in [
+            "https://github.com/o/r/releases/download/v1/app.zip",
+            "https://raw.githubusercontent.com/o/r/main/a.txt",
+            "https://github.com/o/r/blob/main/a.txt",
+            "https://github.com/o/r/issues/12",
+            "https://gitlab.com/o/r",
+            "https://evilgithub.com/o/r",
+            "https://example.com/o/r.zip",
+        ] {
+            assert!(route(url).is_none(), "{} must stay on the HTTP path", url);
+        }
+    }
+
+    #[test]
+    fn keeps_nested_branch_names_from_archive_urls() {
+        let r = route("https://github.com/o/r/archive/refs/heads/feature/deep.zip").unwrap();
+        assert_eq!(r.git_ref.as_deref(), Some("feature/deep"));
     }
 
     #[test]

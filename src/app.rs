@@ -139,11 +139,11 @@ impl App {
         } else {
             ids.to_vec()
         };
-        let removed = self.engine.remove(&ids, finished_only, delete_file).await?;
+        let (removed, deleted) = self.engine.remove(&ids, finished_only, delete_file).await?;
         Ok(serde_json::json!({
             "ok": true,
             "removed": removed.len(),
-            "deleted_files": if delete_file { removed.len() } else { 0 },
+            "deleted_files": deleted,
             "task_ids": removed.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>(),
         }))
     }
@@ -164,7 +164,9 @@ impl App {
             "downloaded": downloaded,
             "total": total,
             "status": meta.status,
-            "suggestion": if meta.kind == crate::model::TaskKind::Torrent {
+            "suggestion": if meta.kind == crate::model::TaskKind::Repo {
+                "GitHub repository: files are fetched in parallel and each blob is verified against its git sha1"
+            } else if meta.kind == crate::model::TaskKind::Torrent {
                 "BitTorrent task: speed depends on peer count, not on connections or mirrors"
             } else if !meta.supports_range {
                 "Server does not support Range: single connection only, no speedup possible"

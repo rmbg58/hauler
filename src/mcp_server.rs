@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SubmitParams {
-    /// URL to download: http(s)://..., or magnet:?xt=... for BitTorrent
+    /// URL to download: http(s)://..., magnet:?xt=... for BitTorrent, or a GitHub
+    /// repository/archive URL (routed to repo mode automatically, no need to choose)
     pub url: String,
-    /// Output file path (absolute recommended). For torrents this is the target directory.
+    /// Output file path (absolute recommended). For torrents and GitHub repositories
+    /// this is the target directory.
     pub output: String,
     /// Number of parallel connections (default 8, max 64)
     #[serde(default)]
@@ -214,6 +216,7 @@ impl DownloadMcpServer {
             token: p.token,
             max_speed: cap,
             state_dir: self.work_dir.clone(),
+            ..Default::default()
         };
         json_of(crate::repo::download_repo(repo_ref, std::path::Path::new(&p.dir), opts).await)
     }
@@ -221,7 +224,7 @@ impl DownloadMcpServer {
 
 // Keep the version literal in sync with Cargo.toml (the macro rejects expressions).
 #[tool_handler(name = "hauler", version = "0.2.0",
-    instructions = "High-performance agent-native downloader. Multi-connection Range download with automatic mirror routing, optional BitTorrent/magnet support, auth headers, aggregate bandwidth caps (max_speed), reliable completion detection, and structured JSON output. For GitHub repositories prefer download_repo over a ZIP URL. Use download_submit then download_wait.")]
+    instructions = "High-performance agent-native downloader. Multi-connection Range download with automatic mirror routing, optional BitTorrent/magnet support, auth headers, aggregate bandwidth caps (max_speed), reliable completion detection, and structured JSON output. GitHub repository and archive URLs are automatically routed to fast per-file repo mode when passed to download_submit; use download_repo only when you need an explicit token, ref or subdirectory override. Use download_submit then download_wait.")]
 impl ServerHandler for DownloadMcpServer {}
 
 fn json_of<T: serde::Serialize>(r: Result<T>) -> String {

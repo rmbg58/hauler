@@ -528,6 +528,54 @@ impl Engine {
             return Ok(meta);
         }
 
+        // GitHub repositories and archives take the repo path automatically.
+        // This must happen BEFORE mirror probing: codeload serves neither a
+        // Content-Length nor Range for its ZIPs, so a "successful" HEAD would
+        // only commit us to one fragile 16 KiB/s stream. Fetching the tree and
+        // pulling blobs individually measured ~300 KB/s on the same link.
+        // Explicit `repo` subcommand users keep their token/subdir overrides;
+        // here we only need the URL, and the task records the original so the
+        // credential boundary stays the same as for any other submission.
+        if let Some(repo_ref) = crate::repo::route(url) {
+            info!(repo = %repo_ref.display(), url = %url, "routing GitHub repository to repo mode");
+            if checksum.is_some() {
+                warn!("--sha256 is ignored for repository tasks (multi-file payload)");
+            }
+            let now = Self::now();
+            let meta = TaskMeta {
+                task_id: id,
+                kind: TaskKind::Repo,
+                url: url.to_string(),
+                origin: url.to_string(),
+                candidates: vec![],
+                parallel_sources: 1,
+                headers,
+                mirror_auth,
+                output: output.to_string(),
+                // The tree size is only known after `start` resolves the commit.
+                total_len: None,
+                length_known: false,
+                // Per-file resume works, just not through HTTP Range at task level.
+                supports_range: true,
+                etag: None,
+                last_modified: None,
+                chunks: vec![Chunk { index: 0, start: 0, end: u64::MAX, downloaded: 0, done: false }],
+                status: TaskStatus::Pending,
+                sha256: None,
+                checksum_passed: None,
+                speed_bps: None,
+                max_speed,
+                eta_secs: None,
+                error: None,
+                status_seq: 0,
+                created_at: now,
+                updated_at: now,
+                removed_at: None,
+            };
+            self.upsert(meta.clone()).await?;
+            return Ok(meta);
+        }
+
         // Probe ALL candidates in parallel, then rank by HEAD latency (fastest first).
         // This is the highest-leverage step: a fast mirror can be 10-25x faster than origin.
         let origin = url.to_string();
@@ -656,6 +704,9 @@ impl Engine {
         // BitTorrent is a different transport entirely: hand off to its own engine.
         if meta.kind == TaskKind::Torrent {
             return crate::bt::start(self, id).await;
+        }
+        if meta.kind == TaskKind::Repo {
+            return crate::repo_task::start(self, id).await;
         }
         // NOTE: we intentionally allow re-starting an `active` task. A leftover `active`
         // status means the previous process died; re-entering is safe because completed
@@ -945,7 +996,11 @@ impl Engine {
         unreachable!()
     }
 
-    async fn is_active(&self, task_id: &str) -> bool {
+    pub(crate) fn work_dir(&self) -> &Path {
+        &self.work_dir
+    }
+
+    pub(crate) async fn is_active(&self, task_id: &str) -> bool {
         let state = self.state.lock().await;
         state
             .iter()
@@ -1167,14 +1222,15 @@ impl Engine {
     }
 
     // ---------------------------------------------------------------------
-    // Progress hooks used by the BitTorrent engine (src/bt.rs). HTTP downloads
-    // update `chunks` inline; BT has no chunks, so it reports through here and
-    // keeps the single synthetic chunk as a byte counter.
+    // Progress hooks used by the BitTorrent (src/bt.rs) and repository
+    // (src/repo_task.rs) engines. HTTP downloads update `chunks` inline; these
+    // transports have no HTTP chunks, so they report through here and keep the
+    // single synthetic chunk as a byte counter.
     // ---------------------------------------------------------------------
-    /// BT progress callback (~1/s). Updates state AND persists, because unlike the HTTP
-    /// path there is no separate checkpoint task: without the flush a killed process
-    /// would leave `tasks.json` showing zero progress for a multi-GB torrent.
-    #[cfg(feature = "bt")]
+    /// Side-transport progress callback (~1/s). Updates state AND persists,
+    /// because unlike the HTTP path there is no separate checkpoint task:
+    /// without the flush a killed process would leave `tasks.json` showing zero
+    /// progress for a multi-GB torrent or a 3000-file repository.
     pub(crate) async fn report_progress(
         &self,
         id: &str,
@@ -1207,7 +1263,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "bt")]
     pub(crate) async fn mark_active(&self, id: &str) -> Result<()> {
         {
             let mut state = self.state.lock().await;
@@ -1220,7 +1275,6 @@ impl Engine {
         self.persist().await
     }
 
-    #[cfg(feature = "bt")]
     pub(crate) async fn mark_complete(&self, id: &str, checksum_passed: Option<bool>) -> Result<()> {
         {
             let mut state = self.state.lock().await;
@@ -1267,7 +1321,7 @@ impl Engine {
 
     /// Pull in whatever other processes have written. Public read paths call
     /// this; the hot write path (`find`) must not, it runs per chunk.
-    async fn sync(&self) {
+    pub(crate) async fn sync(&self) {
         let mut state = self.state.lock().await;
         self.merge_from_disk(&mut state);
     }
@@ -1289,7 +1343,12 @@ impl Engine {
     /// Refuses to touch an `active` task: the transfer lives in memory in
     /// whichever process started it and would keep writing to a path nobody is
     /// tracking any more. Cancel first, then remove.
-    pub async fn remove(&self, ids: &[String], finished_only: bool, delete_file: bool) -> Result<Vec<TaskMeta>> {
+    pub async fn remove(
+        &self,
+        ids: &[String],
+        finished_only: bool,
+        delete_file: bool,
+    ) -> Result<(Vec<TaskMeta>, usize)> {
         self.sync().await;
         let mut removed = Vec::new();
         {
@@ -1319,19 +1378,31 @@ impl Engine {
             }
         }
         if removed.is_empty() {
-            return Ok(removed);
+            return Ok((removed, 0));
         }
         self.persist().await?;
+        let mut deleted = 0usize;
         if delete_file {
             for t in &removed {
-                match tokio::fs::remove_file(&t.output).await {
-                    Ok(()) => {}
+                let out = Path::new(&t.output);
+                match tokio::fs::symlink_metadata(out).await {
+                    // Repo and torrent tasks write a whole directory. Removing
+                    // the record is fine, but recursively deleting a directory
+                    // the user named would be far beyond what "delete file"
+                    // promises - it might hold unrelated files. Keep it.
+                    Ok(m) if m.is_dir() => {
+                        warn!(path = %out.display(), kind = ?t.kind, "output is a directory; files kept");
+                    }
+                    Ok(_) => match tokio::fs::remove_file(out).await {
+                        Ok(()) => deleted += 1,
+                        Err(e) => warn!("could not delete {}: {}", t.output, e),
+                    },
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => warn!("could not delete {}: {}", t.output, e),
+                    Err(e) => warn!("could not stat {}: {}", t.output, e),
                 }
             }
         }
-        Ok(removed)
+        Ok((removed, deleted))
     }
 
     pub async fn pause(&self, id: &str) -> Result<TaskMeta> {
@@ -1557,12 +1628,29 @@ mod tests {
         assert!(dir.join("f.bin").exists(), "the bytes must land in the work dir");
     }
 
+    /// A GitHub repo URL must route without a single HEAD request: there is no
+    /// server here at all, so a probe would fail the submit outright.
+    #[tokio::test]
+    async fn a_github_archive_routes_to_repo_mode_without_probing() {
+        let dir = tmp_dir("route-submit");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let url = "https://codeload.github.com/storytold/photocraft/zip/refs/heads/main";
+        let m = engine
+            .submit(url, "photocraft-main", vec![url.to_string()], None, None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(m.kind, TaskKind::Repo);
+        assert_eq!(m.origin, url, "the original URL is the credential boundary");
+        assert!(m.total_len.is_none(), "tree size is only known after start");
+        assert_eq!(m.output, dir.join("photocraft-main").to_string_lossy());
+    }
+
     #[tokio::test]
     async fn a_removed_task_stops_resolving_but_leaves_a_tombstone() {        let dir = tmp_dir("remove-hidden");
         let engine = Engine::new(dir.clone()).unwrap();
         engine.upsert(meta("t", TaskStatus::Complete, 1, 100)).await.unwrap();
 
-        let removed = engine.remove(&["t".to_string()], false, false).await.unwrap();
+        let (removed, _) = engine.remove(&["t".to_string()], false, false).await.unwrap();
         assert_eq!(removed.len(), 1);
 
         assert!(engine.find("t").await.is_none(), "a removed task must not resolve");
@@ -1599,6 +1687,25 @@ mod tests {
         assert_eq!(disk[0].status_seq, 5);
     }
 
+    /// `--delete-file` must not recursively delete a repo/torrent output
+    /// directory: the user may have put other files there.
+    #[tokio::test]
+    async fn delete_file_keeps_directory_outputs() {
+        let dir = tmp_dir("remove-dir");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("repo");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("keep.txt"), b"keep").unwrap();
+        let mut m = meta("repo", TaskStatus::Complete, 1, 4);
+        m.kind = TaskKind::Repo;
+        m.output = out.to_string_lossy().into_owned();
+        engine.upsert(m).await.unwrap();
+
+        let (_, deleted) = engine.remove(&["repo".to_string()], false, true).await.unwrap();
+        assert_eq!(deleted, 0);
+        assert!(out.join("keep.txt").exists(), "a directory is never removed recursively");
+    }
+
     #[tokio::test]
     async fn removing_a_running_task_is_refused() {
         let dir = tmp_dir("remove-active");
@@ -1622,7 +1729,7 @@ mod tests {
 
         // Engine takes an explicit id list; expanding "everything finished" into
         // ids is the App layer's job, so both CLI and MCP share that rule.
-        let removed = engine
+        let (removed, _) = engine
             .remove(&["done".to_string(), "paused".to_string()], true, false)
             .await
             .unwrap();
