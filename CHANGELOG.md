@@ -2,6 +2,27 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.2.2 — 2026-12-03
+
+**修复**
+
+- **GUI 从 Finder 启动后所有下载都失败**（`cannot open …: Read-only file system`）：
+  相对输出路径此前按进程 cwd 解析，而 .app 的 cwd 是 `/`。现在相对路径一律落在
+  状态目录（`--dir`）下，绝对路径原样保留。
+- GUI 粘贴 GitHub 归档链接（如 `codeload.github.com/…/zip/refs/heads/main`）时，
+  文件名取最后一段得到 `main`，没有扩展名、任何程序都打不开。现在推导为
+  `<repo>-<branch>.zip` / `.tar.gz`。
+
+**新增**
+
+- `hauler remove <task_id>... [--finished] [--delete-file]`，以及 MCP 工具
+  `download_remove`，GUI 中的「删除记录」与「清除已完成」。
+  记录以墓碑形式保留在 `tasks.json` 中并参与多进程合并，因此长驻的 GUI 不会把
+  已删除的记录写回来；**运行中的任务拒绝删除**，需先 `cancel`。
+- 源站不返回 `Content-Length` 时（codeload 的 zip 就是这样），GUI 此前画一条永远
+  为空的进度条，看起来像卡死。现在改为扫动的不确定进度条，并写明「大小未知」
+  与「源站未提供大小，无法并发与续传」。
+
 ## 0.2.1 — 2026-12-03
 
 预编译产物分两个版本，源码不变，只改编译时打开的 feature。

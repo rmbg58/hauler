@@ -122,6 +122,32 @@ impl App {
         Ok(TaskResult::from_meta(&self.engine.cancel(id).await?))
     }
 
+    /// Drop task records. With `finished_only` the ids are a suggestion: any
+    /// task already in a terminal state is removed, running ones are kept.
+    pub async fn remove(
+        &self,
+        ids: &[String],
+        finished_only: bool,
+        delete_file: bool,
+    ) -> Result<serde_json::Value> {
+        let ids = if finished_only && ids.is_empty() {
+            self.engine.list().await
+                .iter()
+                .filter(|t| t.status.is_terminal())
+                .map(|t| t.task_id.clone())
+                .collect::<Vec<_>>()
+        } else {
+            ids.to_vec()
+        };
+        let removed = self.engine.remove(&ids, finished_only, delete_file).await?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "removed": removed.len(),
+            "deleted_files": if delete_file { removed.len() } else { 0 },
+            "task_ids": removed.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>(),
+        }))
+    }
+
     pub async fn diagnose(&self, id: &str) -> Result<serde_json::Value> {
         let meta = self.engine.get(id).await?;
         let downloaded: u64 = meta.chunks.iter().map(|c| c.downloaded).sum();

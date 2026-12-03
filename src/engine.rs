@@ -121,6 +121,9 @@ impl Engine {
                         m.status = d.status;
                         m.status_seq = d.status_seq;
                         m.error = d.error;
+                        // A removal from another process must survive our next
+                        // write; otherwise a long-running GUI resurrects it.
+                        m.removed_at = d.removed_at;
                     }
                 }
             }
@@ -357,7 +360,14 @@ impl Engine {
     }
 
     async fn find(&self, id: &str) -> Option<TaskMeta> {
-        self.state.lock().await.iter().find(|t| t.task_id == id).cloned()
+        // Tombstones stay in the file but are invisible to every caller: a
+        // removed task must not be startable, resolvable or listed.
+        self.state
+            .lock()
+            .await
+            .iter()
+            .find(|t| t.task_id == id && t.removed_at.is_none())
+            .cloned()
     }
 
     async fn upsert(&self, meta: TaskMeta) -> Result<()> {
@@ -468,6 +478,14 @@ impl Engine {
         max_speed: Option<u64>,
         mirror_auth: bool,
     ) -> Result<TaskMeta> {
+        // A relative output is resolved against the work directory, never against
+        // the process cwd. The GUI is launched from Finder with cwd `/`, where a
+        // bare `main` became `/main` and failed with "Read-only file system"; an
+        // MCP server has no meaningful cwd at all, so the work dir is the only
+        // base that means the same thing in every entry point.
+        let output = resolve_output(&self.work_dir, output);
+        let output = output.as_str();
+
         let id = Self::task_id(url, output, &headers);
         if let Some(existing) = self.find(&id).await {
             info!(task_id = %id, "task already exists, returning existing");
@@ -504,6 +522,7 @@ impl Engine {
                 status_seq: 0,
                 created_at: now,
                 updated_at: now,
+                removed_at: None,
             };
             self.upsert(meta.clone()).await?;
             return Ok(meta);
@@ -610,6 +629,7 @@ impl Engine {
             status_seq: 0,
             created_at: now,
             updated_at: now,
+            removed_at: None,
         };
         self.upsert(meta.clone()).await?;
         Ok(meta)
@@ -1254,7 +1274,64 @@ impl Engine {
 
     pub async fn list(&self) -> Vec<TaskMeta> {
         self.sync().await;
-        self.state.lock().await.clone()
+        self.state
+            .lock()
+            .await
+            .iter()
+            .filter(|t| t.removed_at.is_none())
+            .cloned()
+            .collect()
+    }
+
+    /// Remove a task record. `finished_only` restricts it to terminal tasks,
+    /// `delete_file` also unlinks the downloaded file.
+    ///
+    /// Refuses to touch an `active` task: the transfer lives in memory in
+    /// whichever process started it and would keep writing to a path nobody is
+    /// tracking any more. Cancel first, then remove.
+    pub async fn remove(&self, ids: &[String], finished_only: bool, delete_file: bool) -> Result<Vec<TaskMeta>> {
+        self.sync().await;
+        let mut removed = Vec::new();
+        {
+            let mut state = self.state.lock().await;
+            for id in ids {
+                let Some(t) = state.iter_mut().find(|t| &t.task_id == id) else {
+                    anyhow::bail!("task not found: {}", id);
+                };
+                if t.removed_at.is_some() {
+                    continue; // already gone, treat as success
+                }
+                if t.status == TaskStatus::Active {
+                    anyhow::bail!(
+                        "task {} is still running; cancel it before removing",
+                        t.task_id
+                    );
+                }
+                if finished_only && !t.status.is_terminal() {
+                    continue;
+                }
+                t.removed_at = Some(Self::now());
+                // The tombstone has to outrank any copy another process still
+                // holds, and sequence is the only ordering the merge trusts.
+                t.status_seq = t.status_seq.wrapping_add(1);
+                t.updated_at = Self::now();
+                removed.push(t.clone());
+            }
+        }
+        if removed.is_empty() {
+            return Ok(removed);
+        }
+        self.persist().await?;
+        if delete_file {
+            for t in &removed {
+                match tokio::fs::remove_file(&t.output).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => warn!("could not delete {}: {}", t.output, e),
+                }
+            }
+        }
+        Ok(removed)
     }
 
     pub async fn pause(&self, id: &str) -> Result<TaskMeta> {
@@ -1284,6 +1361,19 @@ impl Engine {
         drop(state);
         self.persist().await?;
         Ok(out)
+    }
+}
+
+/// Base a relative output path on the work directory.
+///
+/// Absolute paths pass through untouched; anything else is joined to `work_dir`
+/// rather than the process cwd, which is `/` for an app launched from Finder and
+/// undefined for an MCP server.
+pub(crate) fn resolve_output(work_dir: &Path, output: &str) -> String {
+    if Path::new(output).is_absolute() {
+        output.to_string()
+    } else {
+        work_dir.join(output).to_string_lossy().into_owned()
     }
 }
 
@@ -1394,6 +1484,7 @@ mod tests {
             status_seq: seq,
             created_at: 0,
             updated_at: 0,
+            removed_at: None,
         }
     }
 
@@ -1420,9 +1511,128 @@ mod tests {
         assert!(ids.contains(&"theirs"), "the other process's task must survive: {:?}", ids);
     }
 
+    /// A relative name must land in the work dir. The GUI is launched from Finder
+    /// with cwd `/`, so passing `main` through unchanged wrote to `/main` and
+    /// failed with "Read-only file system" - the download that "would not start".
+    #[test]
+    fn a_relative_output_is_based_on_the_work_dir_not_the_cwd() {
+        let work = Path::new("/Users/someone/Downloads/hauler");
+        assert_eq!(
+            resolve_output(work, "photocraft-main.zip"),
+            "/Users/someone/Downloads/hauler/photocraft-main.zip"
+        );
+        // Absolute paths are the caller's business; do not second-guess them.
+        assert_eq!(
+            resolve_output(work, "/tmp/elsewhere/x.zip"),
+            "/tmp/elsewhere/x.zip"
+        );
+    }
+
+    /// The whole path, not just the string helper: submit with a bare file name
+    /// and confirm the bytes actually land inside the work directory.
     #[tokio::test]
-    async fn resume_is_not_undone_by_the_stale_paused_copy() {
-        let dir = tmp_dir("resume");
+    async fn submitting_a_relative_name_writes_inside_the_work_dir() {
+        let base = serve(|req| {
+            if req.starts_with("HEAD") {
+                head(4, "rel")
+            } else {
+                partial(b"abcd")
+            }
+        })
+        .await;
+        let dir = tmp_dir("relative-submit");
+        let engine = Engine::new(dir.clone()).unwrap();
+
+        let m = engine
+            .submit(&base, "f.bin", vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            Path::new(&m.output),
+            dir.join("f.bin"),
+            "a relative output must be based on the work dir"
+        );
+
+        engine.start(&m.task_id).await.unwrap();
+        assert!(dir.join("f.bin").exists(), "the bytes must land in the work dir");
+    }
+
+    #[tokio::test]
+    async fn a_removed_task_stops_resolving_but_leaves_a_tombstone() {        let dir = tmp_dir("remove-hidden");
+        let engine = Engine::new(dir.clone()).unwrap();
+        engine.upsert(meta("t", TaskStatus::Complete, 1, 100)).await.unwrap();
+
+        let removed = engine.remove(&["t".to_string()], false, false).await.unwrap();
+        assert_eq!(removed.len(), 1);
+
+        assert!(engine.find("t").await.is_none(), "a removed task must not resolve");
+        assert!(engine.list().await.is_empty(), "a removed task must not be listed");
+
+        let disk = Engine::load_state(&dir);
+        assert_eq!(disk.len(), 1, "the tombstone stays in the file, not spliced out");
+        assert!(disk[0].removed_at.is_some());
+    }
+
+    /// The reason removal cannot be a plain splice: a long-running GUI holds its
+    /// own copy and merges in everything on disk it does not know about, so a
+    /// deleted row would simply come back on its next write.
+    #[tokio::test]
+    async fn a_removal_survives_a_foreign_process_rewriting_its_stale_copy() {
+        let dir = tmp_dir("remove-foreign");
+        let engine = Engine::new(dir.clone()).unwrap();
+        engine.upsert(meta("t", TaskStatus::Complete, 4, 100)).await.unwrap();
+
+        // Another process removes it: same task, next sequence, tombstoned.
+        let mut tomb = meta("t", TaskStatus::Complete, 5, 100);
+        tomb.removed_at = Some(1);
+        write_disk(&dir, vec![tomb]);
+
+        // Our copy is still alive at seq 4. Rewriting state must not resurrect it.
+        engine.persist().await.unwrap();
+
+        let disk = Engine::load_state(&dir);
+        assert_eq!(disk.len(), 1);
+        assert!(
+            disk[0].removed_at.is_some(),
+            "a stale in-memory copy must not clear the tombstone"
+        );
+        assert_eq!(disk[0].status_seq, 5);
+    }
+
+    #[tokio::test]
+    async fn removing_a_running_task_is_refused() {
+        let dir = tmp_dir("remove-active");
+        let engine = Engine::new(dir.clone()).unwrap();
+        engine.upsert(meta("t", TaskStatus::Active, 1, 10)).await.unwrap();
+
+        let err = engine.remove(&["t".to_string()], false, false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("still running"),
+            "must say why: {err}"
+        );
+        assert!(engine.find("t").await.is_some(), "task must still be there");
+    }
+
+    #[tokio::test]
+    async fn finished_only_leaves_unfinished_tasks_alone() {
+        let dir = tmp_dir("remove-finished");
+        let engine = Engine::new(dir.clone()).unwrap();
+        engine.upsert(meta("done", TaskStatus::Complete, 1, 100)).await.unwrap();
+        engine.upsert(meta("paused", TaskStatus::Paused, 1, 40)).await.unwrap();
+
+        // Engine takes an explicit id list; expanding "everything finished" into
+        // ids is the App layer's job, so both CLI and MCP share that rule.
+        let removed = engine
+            .remove(&["done".to_string(), "paused".to_string()], true, false)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = removed.iter().map(|t| t.task_id.as_str()).collect();
+        assert_eq!(ids, vec!["done"]);
+        assert!(engine.find("paused").await.is_some(), "an unfinished task stays");
+    }
+
+    #[tokio::test]
+    async fn resume_is_not_undone_by_the_stale_paused_copy() {        let dir = tmp_dir("resume");
         let engine = Engine::new(dir.clone()).unwrap();
         // We resumed locally: active, seq 5. Disk still holds the pause: seq 4.
         engine.upsert(meta("t", TaskStatus::Active, 5, 40)).await.unwrap();

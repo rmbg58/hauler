@@ -120,6 +120,16 @@ pub struct TaskMeta {
     pub status_seq: u64,
     pub created_at: u64, // unix seconds
     pub updated_at: u64,
+    /// Set when the user removes the record; the entry stays in `tasks.json` as
+    /// a tombstone rather than being spliced out.
+    ///
+    /// Deleting the row outright does not work here: another process (the GUI)
+    /// holds its own copy in memory, and its next write merges every task on
+    /// disk it does not know about - which would resurrect the record. A
+    /// tombstone travels the same merge path as a status change, so whoever
+    /// writes last still agrees that the task is gone.
+    #[serde(default)]
+    pub removed_at: Option<u64>,
 }
 
 /// Structured result returned by every CLI command and MCP tool.

@@ -8,6 +8,7 @@ mod install;
 pub mod mirrors;
 mod mcp_server;
 mod model;
+mod naming;
 mod ratelimit;
 mod repo;
 

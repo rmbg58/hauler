@@ -75,6 +75,19 @@ pub struct IdParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct RemoveParams {
+    /// Task IDs to remove. May be empty when finished=true.
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// Remove every task that already reached a terminal state
+    #[serde(default)]
+    pub finished: bool,
+    /// Also delete the downloaded files from disk
+    #[serde(default)]
+    pub delete_files: bool,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WaitParams {
     /// Task ID returned by download_submit
     pub id: String,
@@ -167,6 +180,11 @@ impl DownloadMcpServer {
     #[tool(description = "Diagnose why a download is slow: checks Range support, connection count, and mirror usage, then suggests a fix.")]
     async fn download_diagnose(&self, Parameters(p): Parameters<IdParams>) -> String {
         json_of(self.app.diagnose(&p.id).await)
+    }
+
+    #[tool(description = "Delete task records. Set finished=true to clear every completed, failed and canceled task at once. Downloaded files are kept unless delete_files=true. Refuses to remove a task that is still running; cancel it first.")]
+    async fn download_remove(&self, Parameters(p): Parameters<RemoveParams>) -> String {
+        json_of(self.app.remove(&p.ids, p.finished, p.delete_files).await)
     }
 
     #[tool(description = "Download a whole GitHub repository as individual files instead of a ZIP. Files are pulled from raw.githubusercontent.com in parallel, each verified against its git blob SHA-1, resumable per file, with duplicate blobs hard-linked once. Much faster and safer than a zip on throttled cross-border links.")]

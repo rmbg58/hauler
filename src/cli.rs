@@ -111,6 +111,17 @@ pub enum Commands {
         /// Task id returned by `submit`
         id: String,
     },
+    /// Delete task records. The downloaded files are kept unless `--delete-file`
+    Remove {
+        /// Task ids. Omit when using `--finished`
+        ids: Vec<String>,
+        /// Remove every task that already finished (complete, failed or canceled)
+        #[arg(long)]
+        finished: bool,
+        /// Also delete the downloaded files from disk
+        #[arg(long)]
+        delete_file: bool,
+    },
     /// Register hauler with every AI agent found on this machine (MCP + skill)
     Install {
         /// Where agents should save downloads [default: ~/Downloads/hauler]
@@ -340,6 +351,10 @@ impl Cli {
             }
             Commands::Diagnose { id } => {
                 let r = app.diagnose(&id).await?;
+                println!("{}", serde_json::to_string(&r)?);
+            }
+            Commands::Remove { ids, finished, delete_file } => {
+                let r = app.remove(&ids, finished, delete_file).await?;
                 println!("{}", serde_json::to_string(&r)?);
             }
         }

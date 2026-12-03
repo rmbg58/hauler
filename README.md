@@ -224,6 +224,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | `download_pause` | 暂停，进度保留 |
 | `download_cancel` | 取消任务（已下载内容保留） |
 | `download_diagnose` | 解释为什么慢、还有没有优化空间 |
+| `download_remove` | 删除任务记录（`ids`、`finished`、`delete_files`） |
 | `download_repo` | 逐文件下载 GitHub 仓库 |
 
 ---
@@ -241,6 +242,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | `pause` | 暂停 | `<task_id>` |
 | `cancel` | 取消任务（已下载内容保留，可再 `start`） | `<task_id>` |
 | `diagnose` | 诊断速度瓶颈 | `<task_id>` |
+| `remove` | 删除任务记录（文件默认保留，`--finished` 清空所有已结束任务，`--delete-file` 连文件一起删） | `<task_id>...` |
 | `install` | 注册到本机所有 agent | `--dry-run`、`--print`、`--uninstall`、`--download-dir`、`--bin-dir` |
 | `mcp` | 启动 MCP stdio 服务 | — |
 | `gui` | 启动图形界面（需 `--features gui` 构建） | — |

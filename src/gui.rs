@@ -24,6 +24,7 @@
 //!     network call is spawned onto the tokio runtime.
 use crate::app::App;
 use crate::model::{TaskResult, TaskStatus};
+use crate::naming::derive_output;
 use crate::ratelimit::parse_speed;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
@@ -464,6 +465,45 @@ impl DownloadGui {
         self.token_input.clear();
     }
 
+    /// Delete one task record (files stay). Same local-state path as pause and
+    /// cancel: it is a file write, not a network call, so blocking is fine.
+    fn remove_task(&mut self, id: String) {
+        let app = self.app.clone();
+        match self.rt.block_on(app.remove(&[id], false, false)) {
+            Ok(v) => {
+                let n = v["removed"].as_u64().unwrap_or(0);
+                self.selected = None;
+                let msg = if self.cjk {
+                    format!("已删除 {} 条记录", n)
+                } else {
+                    format!("Removed {} record(s)", n)
+                };
+                self.set_status(msg);
+            }
+            Err(e) => self.set_status(e.to_string()),
+        }
+        self.refresh();
+    }
+
+    /// Delete every terminal record in one go, which is what "清理" usually means.
+    fn clear_finished(&mut self) {
+        let app = self.app.clone();
+        match self.rt.block_on(app.remove(&[], true, false)) {
+            Ok(v) => {
+                let n = v["removed"].as_u64().unwrap_or(0);
+                self.selected = None;
+                let msg = if self.cjk {
+                    format!("已清除 {} 条已完成记录", n)
+                } else {
+                    format!("Cleared {} finished record(s)", n)
+                };
+                self.set_status(msg);
+            }
+            Err(e) => self.set_status(e.to_string()),
+        }
+        self.refresh();
+    }
+
     fn action_on_selected(&mut self, action: &str) {
         let Some(id) = self.selected.clone() else { return };
         let cjk = self.cjk;
@@ -607,10 +647,39 @@ fn stat(ui: &mut egui::Ui, text: &str, color: Color32) {
     );
 }
 
-/// Right-aligned "进行中 1 · 共 3" built from explicit parts.
-fn stat_row(ui: &mut egui::Ui, p: &Palette, active: usize, total: usize, cjk: bool) {
+/// Right-aligned "进行中 1 · 共 3", optionally followed by a clear action.
+///
+/// Returns true when the user asked to clear finished tasks. The button lives in
+/// this row rather than a toolbar because it only makes sense next to the count
+/// it is about to change.
+fn stat_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    active: usize,
+    total: usize,
+    finished: usize,
+    cjk: bool,
+) -> bool {
+    let mut clear = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         // Built right to left: the visual order is the reverse of this.
+        if finished > 0 {
+            let b = egui::Button::new(
+                RichText::new(l(cjk, "清除已完成", "clear finished"))
+                    .size(11.0)
+                    .color(p.tertiary),
+            )
+            .frame(false);
+            if ui.add(b).on_hover_text(l(
+                cjk,
+                "删除已完成、已失败、已取消的任务记录（不删除文件）",
+                "Remove finished, failed and canceled records (files are kept)",
+            )).clicked()
+            {
+                clear = true;
+            }
+            ui.add_space(12.0);
+        }
         stat(ui, &total.to_string(), p.secondary);
         ui.add_space(4.0);
         stat(ui, l(cjk, "共", "of"), p.tertiary);
@@ -623,6 +692,7 @@ fn stat_row(ui: &mut egui::Ui, p: &Palette, active: usize, total: usize, cjk: bo
             stat(ui, l(cjk, "进行中", "active"), p.tertiary);
         }
     });
+    clear
 }
 
 /// Sort weight for the task list: live work first, finished work last.
@@ -861,6 +931,21 @@ impl eframe::App for DownloadGui {
                                 self.action_on_selected("reveal");
                             }
                         }
+                        // Records are removable only once they are terminal: a
+                        // running transfer lives in memory elsewhere and would
+                        // keep writing to a path nothing tracks any more.
+                        if st.is_terminal()
+                            && ui
+                                .button(l(cjk, "删除记录", "Remove"))
+                                .on_hover_text(l(
+                                    cjk,
+                                    "删除这条任务记录，已下载的文件保留",
+                                    "Remove this record; the downloaded file is kept",
+                                ))
+                                .clicked()
+                        {
+                            self.remove_task(t.task_id.clone());
+                        }
                         if matches!(st, TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending) {
                             if ui.button(l(cjk, "取消", "Cancel")).clicked() {
                                 self.action_on_selected("cancel");
@@ -917,6 +1002,12 @@ impl eframe::App for DownloadGui {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.add_space(14.0);
+                        let finished = self
+                            .tasks
+                            .iter()
+                            .filter(|t| t.status.is_terminal())
+                            .count();
+                        let mut clear = false;
                         // Section header and count share one row, laid out on the
                         // same optical column as the cards (20 px inset each side)
                         // instead of floating in the window chrome. Both sides are
@@ -933,10 +1024,20 @@ impl eframe::App for DownloadGui {
                                             .color(p.tertiary)
                                             .family(FontFamily::Name(CJK_UI.into())),
                                     );
-                                    stat_row(ui, &p, active, self.tasks.len(), cjk);
+                                    clear = stat_row(
+                                        ui,
+                                        &p,
+                                        active,
+                                        self.tasks.len(),
+                                        finished,
+                                        cjk,
+                                    );
                                 });
                             });
                         });
+                        if clear {
+                            self.clear_finished();
+                        }
                         ui.add_space(6.0);
 
                         let mut new_hover: Option<String> = None;
@@ -1056,6 +1157,13 @@ fn task_card_body(ui: &mut egui::Ui, t: &TaskResult, p: &Palette, cjk: bool) {
                         .size(11.5)
                         .color(p.secondary),
                 );
+            } else if !done {
+                // No Content-Length: a percentage would be a fabrication.
+                ui.label(
+                    RichText::new(l(cjk, "大小未知", "size unknown"))
+                        .size(11.5)
+                        .color(p.secondary),
+                );
             }
         });
     });
@@ -1063,7 +1171,16 @@ fn task_card_body(ui: &mut egui::Ui, t: &TaskResult, p: &Palette, cjk: bool) {
     if !done {
         ui.add_space(7.0);
         let fill = if t.status == TaskStatus::Error { p.track } else { p.accent };
-        progress_bar(ui, progress, fill, p);
+        if total > 0 {
+            progress_bar(ui, progress, fill, p);
+        } else if t.status == TaskStatus::Active {
+            // A zero-filled bar is indistinguishable from a stalled download.
+            // Sweep a stub instead so "unknown" still looks alive.
+            let now = ui.input(|i| i.time);
+            indeterminate_bar(ui, fill, p, now);
+        } else {
+            progress_bar(ui, 0.0, fill, p);
+        }
     }
 
     // One metrics line, ordered by what a person checks next.
@@ -1097,6 +1214,11 @@ fn task_card_body(ui: &mut egui::Ui, t: &TaskResult, p: &Palette, cjk: bool) {
                     parts.push(format!("{} {}", l(cjk, "剩余", "ETA"), human_eta(eta)));
                 }
             }
+            // Say why there is no percentage and no ETA, instead of leaving the
+            // user to guess whether the download is broken.
+            if total == 0 {
+                parts.push(l(cjk, "源站未提供大小，无法并发与续传", "no size from server: single stream, no resume").to_string());
+            }
         }
     }
     if !parts.is_empty() {
@@ -1121,22 +1243,36 @@ fn progress_bar(ui: &mut egui::Ui, frac: f32, fill: Color32, p: &Palette) {
     }
 }
 
-// -------------------------------------------------------------------- helpers
-
-/// Derive a file name from a URL so the common case needs one field only.
-fn derive_output(url: &str) -> String {
-    if url.starts_with("magnet:") {
-        return String::new(); // torrents need a directory, ask for it explicitly
+/// Progress for a stream whose total size the server never declared.
+///
+/// Unknown length is not "0%": it means the bar cannot express progress at all,
+/// so it sweeps instead of filling. Clipped to the trough so the stub cannot
+/// paint past the rounded ends.
+fn indeterminate_bar(ui: &mut egui::Ui, fill: Color32, p: &Palette, time: f64) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
+    let r = CornerRadius::same(3);
+    let painter = ui.painter();
+    painter.rect_filled(rect, r, p.track);
+    if w <= 1.0 {
+        return;
     }
-    let no_query = url.split(['?', '#']).next().unwrap_or(url);
-    let last = no_query.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
-    let name = last.trim();
-    if name.is_empty() || name == "." {
-        String::new()
-    } else {
-        name.to_string()
+    let stub = (w * 0.24).max(22.0);
+    let phase = (time * 0.55).rem_euclid(1.0) as f32;
+    let x = (w + stub) * phase - stub;
+    let x0 = x.max(0.0);
+    let x1 = (x + stub).min(w);
+    if x1 > x0 {
+        let f = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + x0, rect.min.y),
+            Vec2::new(x1 - x0, rect.height()),
+        );
+        painter.rect_filled(f, r, fill);
     }
 }
+
+// -------------------------------------------------------------------- helpers
+
 
 fn file_name(path: &str) -> &str {
     Path::new(path)

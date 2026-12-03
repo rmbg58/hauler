@@ -44,6 +44,11 @@ Plain `curl -O` is still fine for a few KB or a quick probe.
 
 # Leave bandwidth for other work: process-wide cap, not per connection.
 {{HAULER_BIN}} submit "<url>" --output "<path>" --max-speed 5M --start
+
+# Clean up records once you have read the result. Files are kept unless
+# --delete-file is passed.
+{{HAULER_BIN}} remove <task_id>
+{{HAULER_BIN}} remove --finished
 ```
 
 ## Reading the result
@@ -72,3 +77,8 @@ re-downloading from zero.
   publisher provides one.
 - The task state lives in `<download dir>/tasks.json`; concurrent `hauler`
   commands (and the GUI) share it safely.
+- Relative `--output` paths are resolved against the download directory, not the
+  process cwd. Prefer absolute paths anyway.
+- Remove finished records after reading them, so a long-lived workspace does not
+  accumulate thousands of entries. `remove` refuses a task that is still
+  running — `cancel` it first.
