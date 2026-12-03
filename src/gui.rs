@@ -293,6 +293,7 @@ fn l(cjk: bool, cn: &'static str, en: &'static str) -> &'static str {
 #[derive(Clone)]
 enum RemoveTarget {
     One(String),
+    Many(Vec<String>),
     Finished,
 }
 
@@ -335,6 +336,9 @@ struct DownloadGui {
     speed_memo: std::collections::HashMap<String, StickySpeed>,
     /// Set by the remove buttons; never act on a delete without this dialog.
     pending_remove: Option<RemoveDialog>,
+    /// Batch-record mode: checkbox on every row, one confirmation for all.
+    batch_mode: bool,
+    batch_selected: std::collections::HashSet<String>,
     /// Debug-build only: `HAULER_SNAPSHOT=/path.png` draws a few frames, dumps
     /// the framebuffer and exits. Reading the framebuffer through the renderer
     /// rather than the window server means documentation screenshots do not
@@ -377,6 +381,8 @@ impl DownloadGui {
             last_refresh: std::time::Instant::now() - Duration::from_secs(1),
             speed_memo: std::collections::HashMap::new(),
             pending_remove: None,
+            batch_mode: false,
+            batch_selected: std::collections::HashSet::new(),
             #[cfg(debug_assertions)]
             snapshot: std::env::var("HAULER_SNAPSHOT").ok().map(|p| (PathBuf::from(p), 0)),
         };
@@ -543,6 +549,28 @@ impl DownloadGui {
         self.refresh();
     }
 
+    /// Delete an explicit set of records chosen with the row checkboxes.
+    fn remove_many(&mut self, ids: Vec<String>, delete_file: bool) {
+        let app = self.app.clone();
+        match self.rt.block_on(app.remove(&ids, false, delete_file)) {
+            Ok(v) => {
+                let n = v["removed"].as_u64().unwrap_or(0);
+                let d = v["deleted_files"].as_u64().unwrap_or(0);
+                self.set_status(format!(
+                    "{} {} / {} {}",
+                    l(self.cjk, "已删除", "Removed"),
+                    n,
+                    l(self.cjk, "条记录，删除", "record(s), deleted"),
+                    d
+                ));
+            }
+            Err(e) => self.set_status(e.to_string()),
+        }
+        self.batch_selected.clear();
+        self.batch_mode = false;
+        self.refresh();
+    }
+
     /// Delete every terminal record in one go, which is what "清理" usually means.
     fn clear_finished(&mut self, delete_file: bool) {
         let app = self.app.clone();
@@ -569,6 +597,7 @@ impl DownloadGui {
     fn removable_files(&self, target: &RemoveTarget) -> Vec<String> {
         let tasks: Vec<&TaskResult> = match target {
             RemoveTarget::One(id) => self.tasks.iter().filter(|t| &t.task_id == id).collect(),
+            RemoveTarget::Many(ids) => self.tasks.iter().filter(|t| ids.contains(&t.task_id)).collect(),
             RemoveTarget::Finished => self.tasks.iter().filter(|t| t.status.is_terminal()).collect(),
         };
         tasks
@@ -608,17 +637,22 @@ impl DownloadGui {
 
             match &dialog {
                 RemoveDialog::Choose { .. } => {
-                    let intro = match &target {
+                    let intro: String = match &target {
                         RemoveTarget::One(_) => l(
                             cjk,
                             "只删除这条任务记录，已下载的文件默认保留在磁盘上。",
                             "Only this task record is removed. The downloaded file stays on disk by default.",
-                        ),
+                        ).to_string(),
+                        RemoveTarget::Many(ids) => if cjk {
+                            format!("只删除选中的 {} 条记录，已下载的文件默认保留在磁盘上。", ids.len())
+                        } else {
+                            format!("Only the {} selected records are removed. Downloaded files stay on disk by default.", ids.len())
+                        },
                         RemoveTarget::Finished => l(
                             cjk,
                             "只删除已结束任务的记录，已下载的文件默认保留在磁盘上。",
                             "Only finished task records are removed. Downloaded files stay on disk by default.",
-                        ),
+                        ).to_string(),
                     };
                     ui.label(RichText::new(intro).size(12.5).color(p.secondary));
                     ui.add_space(6.0);
@@ -720,6 +754,7 @@ impl DownloadGui {
                 self.pending_remove = None;
                 match t {
                     RemoveTarget::One(id) => self.remove_task(id, delete_file),
+                    RemoveTarget::Many(ids) => self.remove_many(ids, delete_file),
                     RemoveTarget::Finished => self.clear_finished(delete_file),
                 }
             }
@@ -896,6 +931,63 @@ impl DownloadGui {
 
 // ------------------------------------------------------------------ painting
 
+/// Tiny hand-drawn glyphs. No icon font: the CJK fallback font has no gear or
+/// bin glyph, and a missing glyph here would look like a broken square.
+#[derive(Clone, Copy)]
+enum Icon {
+    Settings,
+    Trash,
+}
+
+fn icon_button(ui: &mut egui::Ui, p: &Palette, icon: Icon, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(size, size), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), p.control_hover);
+    }
+    let c = if resp.hovered() { p.text } else { p.secondary };
+    let center = rect.center();
+    let s = size / 28.0;
+    let stroke = egui::Stroke::new(1.5 * s, c);
+    match icon {
+        Icon::Settings => {
+            let r = 5.6 * s;
+            ui.painter().circle_stroke(center, r, stroke);
+            ui.painter().circle_stroke(center, 2.1 * s, stroke);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let d = Vec2::new(a.cos(), a.sin());
+                ui.painter().line_segment(
+                    [center + d * (r + 1.6 * s), center + d * (r + 4.2 * s)],
+                    stroke,
+                );
+            }
+        }
+        Icon::Trash => {
+            let body = egui::Rect::from_center_size(center + Vec2::new(0.0, 1.0 * s), Vec2::new(11.0 * s, 12.0 * s));
+            ui.painter().rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            ui.painter().line_segment(
+                [egui::pos2(body.left() - 2.0 * s, body.top()), egui::pos2(body.right() + 2.0 * s, body.top())],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(center.x - 3.0 * s, body.top() - 2.0 * s), egui::pos2(center.x + 3.0 * s, body.top() - 2.0 * s)],
+                stroke,
+            );
+            for i in 1..3 {
+                let x = body.left() + (i as f32) * body.width() / 3.0;
+                ui.painter().line_segment(
+                    [egui::pos2(x, body.top() + 2.0 * s), egui::pos2(x, body.bottom() - 2.0 * s)],
+                    stroke,
+                );
+            }
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// Filled accent button - the single primary action in the window.
 fn primary_button(ui: &mut egui::Ui, p: &Palette, text: &str, enabled: bool) -> egui::Response {
     let fg = if enabled { Color32::WHITE } else { p.tertiary };
@@ -995,7 +1087,7 @@ fn chevron(ui: &mut egui::Ui, open: bool, color: Color32) -> egui::Rect {
 fn stat(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(
         RichText::new(text)
-            .size(11.0)
+            .size(11.5)
             .color(color)
             .family(FontFamily::Name(CJK_UI.into())),
     );
@@ -1013,18 +1105,37 @@ fn stat_row(
     total: usize,
     finished: usize,
     cjk: bool,
-) -> bool {
+    batch_mode: bool,
+    selected: usize,
+) -> (bool, bool, bool) {
     let mut clear = false;
+    let mut toggle_batch = false;
+    let mut clear_selected = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         // Built right to left: the visual order is the reverse of this.
+        if batch_mode && selected > 0 {
+            if ui.small_button(RichText::new(format!("{} ({})", l(cjk, "删除所选", "Delete"), selected))
+                .size(11.5)
+                .color(p.text)).clicked()
+            {
+                clear_selected = true;
+            }
+            ui.add_space(12.0);
+        }
+        if ui.small_button(RichText::new(if batch_mode {
+            l(cjk, "退出批量", "Done")
+        } else {
+            l(cjk, "批量", "Batch")
+        }).size(11.5).color(p.secondary)).clicked()
+        {
+            toggle_batch = true;
+        }
+        ui.add_space(12.0);
         if finished > 0 {
-            let b = egui::Button::new(
-                RichText::new(l(cjk, "清除已完成", "clear finished"))
-                    .size(11.0)
-                    .color(p.tertiary),
-            )
-            .frame(false);
-            if ui.add(b).on_hover_text(l(
+            let b = RichText::new(l(cjk, "清除已完成", "Clear finished"))
+                .size(11.5)
+                .color(p.secondary);
+            if ui.small_button(b).on_hover_text(l(
                 cjk,
                 "删除已完成、已失败、已取消的任务记录（文件默认保留，可确认后一并删除）",
                 "Remove finished, failed and canceled records (files kept by default; optional confirmation to delete)",
@@ -1046,7 +1157,7 @@ fn stat_row(
             stat(ui, l(cjk, "进行中", "active"), p.tertiary);
         }
     });
-    clear
+    (clear, toggle_batch, clear_selected)
 }
 
 /// Sort weight for the task list: live work first, finished work last.
@@ -1142,12 +1253,14 @@ impl eframe::App for DownloadGui {
                     .inner_margin(Margin::symmetric(24, 18)),
             )
             .show(ctx, |ui| {
-                // Title only. The task count belongs to the task list, not to the
-                // window chrome: parked up here it reads as a global app metric.
+                // No in-app wordmark: macOS already puts "hauler" in the title
+                // bar. Repeating it ate 40 px of height for no information.
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("hauler").size(19.0).strong().color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(l(cjk, "设置", "Settings")).clicked() {
+                        if icon_button(ui, &p, Icon::Settings, 26.0)
+                            .on_hover_text(l(cjk, "设置", "Settings"))
+                            .clicked()
+                        {
                             self.settings_draft = Some(self.settings.clone());
                             self.settings_error = None;
                         }
@@ -1260,6 +1373,10 @@ impl eframe::App for DownloadGui {
         );
 
         // ------------------------------------------------------- status bar
+        // An empty bar saying "select a task" is noise. Show it only when there
+        // is a status message or a selected task with actual actions.
+        let show_actions = self.selected.is_some() || !self.status_text().is_empty();
+        if show_actions {
         let actions = egui::TopBottomPanel::bottom("actions")
             .frame(
                 egui::Frame::NONE
@@ -1268,17 +1385,7 @@ impl eframe::App for DownloadGui {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let msg = self.status_text();
-                    let hint = if msg.is_empty() {
-                        if self.selected.is_some() {
-                            String::new()
-                        } else {
-                            l(cjk, "选择一个任务后可操作", "Select a task to act on it").to_string()
-                        }
-                    } else {
-                        msg
-                    };
-                    ui.label(RichText::new(hint).size(11.5).color(p.secondary));
+                    ui.label(RichText::new(self.status_text()).size(11.5).color(p.secondary));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let sel = self.selected_task().cloned();
@@ -1286,23 +1393,6 @@ impl eframe::App for DownloadGui {
                         // three greyed-out buttons is noise, not an affordance.
                         let Some(t) = sel else { return };
                         let st = t.status.clone();
-                        // Records are removable only once they are terminal: a
-                        // running transfer lives in memory elsewhere and would
-                        // keep writing to a path nothing tracks any more.
-                        if st.is_terminal()
-                            && ui
-                                .button(l(cjk, "删除记录", "Remove"))
-                                .on_hover_text(l(
-                                    cjk,
-                                    "删除这条任务记录；文件默认保留，弹窗中可确认一并删除",
-                                    "Remove this record; files are kept by default, with a confirm step to delete them",
-                                ))
-                                .clicked()
-                        {
-                            self.pending_remove = Some(RemoveDialog::Choose {
-                                target: RemoveTarget::One(t.task_id.clone()),
-                            });
-                        }
                         if matches!(st, TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending) {
                             if ui.button(l(cjk, "取消", "Cancel")).clicked() {
                                 self.action_on_selected("cancel");
@@ -1328,6 +1418,7 @@ impl eframe::App for DownloadGui {
             actions.response.rect.top() + 0.5,
             Stroke::new(1.0_f32, p.separator),
         );
+        }
 
         // ------------------------------------------------------ task cards
         egui::CentralPanel::default()
@@ -1365,6 +1456,8 @@ impl eframe::App for DownloadGui {
                             .filter(|t| t.status.is_terminal())
                             .count();
                         let mut clear = false;
+                        let mut toggle_batch = false;
+                        let mut clear_selected = false;
                         // Section header and count share one row, laid out on the
                         // same optical column as the cards (20 px inset each side)
                         // instead of floating in the window chrome. Both sides are
@@ -1381,13 +1474,15 @@ impl eframe::App for DownloadGui {
                                             .color(p.tertiary)
                                             .family(FontFamily::Name(CJK_UI.into())),
                                     );
-                                    clear = stat_row(
+                                    (clear, toggle_batch, clear_selected) = stat_row(
                                         ui,
                                         &p,
                                         active,
                                         self.tasks.len(),
                                         finished,
                                         cjk,
+                                        self.batch_mode,
+                                        self.batch_selected.len(),
                                     );
                                 });
                             });
@@ -1395,6 +1490,15 @@ impl eframe::App for DownloadGui {
                         if clear {
                             self.pending_remove = Some(RemoveDialog::Choose {
                                 target: RemoveTarget::Finished,
+                            });
+                        }
+                        if toggle_batch {
+                            self.batch_mode = !self.batch_mode;
+                            self.batch_selected.clear();
+                        }
+                        if clear_selected && !self.batch_selected.is_empty() {
+                            self.pending_remove = Some(RemoveDialog::Choose {
+                                target: RemoveTarget::Many(self.batch_selected.iter().cloned().collect()),
                             });
                         }
                         ui.add_space(6.0);
@@ -1420,6 +1524,8 @@ impl eframe::App for DownloadGui {
                             // bar then collapses to a single dot.
                             let mut card_rect = egui::Rect::NOTHING;
                             let mut reveal = false;
+                            let mut remove = false;
+                            let mut checked = self.batch_selected.contains(&t.task_id);
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
                                 let width = ui.available_width() - 20.0;
@@ -1431,12 +1537,15 @@ impl eframe::App for DownloadGui {
                                         .inner_margin(Margin::symmetric(16, 13))
                                         .show(ui, |ui| {
                                             ui.set_width(width - 32.0);
-                                            reveal = task_card_body(
+                                            (reveal, remove) = task_card_body(
                                                 ui,
                                                 t,
                                                 &p,
                                                 cjk,
                                                 self.speed_memo.get(&t.task_id),
+                                                hovered,
+                                                self.batch_mode,
+                                                &mut checked,
                                             );
                                         });
                                     card_rect = frame.response.rect;
@@ -1469,6 +1578,18 @@ impl eframe::App for DownloadGui {
                                 if was_clicked {
                                     clicked = Some(t.task_id.clone());
                                 }
+                            }
+                            if checked != self.batch_selected.contains(&t.task_id) {
+                                if checked {
+                                    self.batch_selected.insert(t.task_id.clone());
+                                } else {
+                                    self.batch_selected.remove(&t.task_id);
+                                }
+                            }
+                            if remove {
+                                self.pending_remove = Some(RemoveDialog::Choose {
+                                    target: RemoveTarget::One(t.task_id.clone()),
+                                });
                             }
                             if reveal {
                                 reveal_in_file_manager(&t.path);
@@ -1516,8 +1637,12 @@ fn task_card_body(
     p: &Palette,
     cjk: bool,
     sticky: Option<&StickySpeed>,
-) -> bool {
+    hovered: bool,
+    batch_mode: bool,
+    checked: &mut bool,
+) -> (bool, bool) {
     let mut reveal = false;
+    let mut remove = false;
     let total = t.total_len.unwrap_or(0);
     let progress = if total > 0 {
         (t.downloaded as f32 / total as f32).clamp(0.0, 1.0)
@@ -1527,6 +1652,14 @@ fn task_card_body(
     let done = t.status == TaskStatus::Complete;
 
     ui.horizontal(|ui| {
+        if batch_mode {
+            ui.add_enabled(
+                t.status != TaskStatus::Active,
+                egui::Checkbox::new(checked, ""),
+            )
+            .on_hover_text(l(cjk, "选中此记录", "Select this record"));
+            ui.add_space(4.0);
+        }
         // Status dot instead of an icon font: no glyph dependency.
         let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.5, status_color(&t.status, p));
@@ -1538,8 +1671,21 @@ fn task_card_body(
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Rightmost in a right-to-left row: the folder action belongs to
-            // THIS record, not behind a selection + bottom-toolbar round trip.
+            // Delete lives on the record itself, revealed only while hovered so
+            // a finished list stays quiet. Still goes through the same confirm.
+            if hovered
+                && t.status.is_terminal()
+                && icon_button(ui, &p, Icon::Trash, 22.0)
+                    .on_hover_text(l(cjk, "删除这条记录", "Remove this record"))
+                    .clicked()
+            {
+                remove = true;
+            }
+            if hovered {
+                ui.add_space(6.0);
+            }
+            // The folder action belongs to THIS record, not behind a selection
+            // + bottom-toolbar round trip.
             if done
                 && ui
                     .small_button(l(cjk, "打开", "Open"))
@@ -1597,7 +1743,7 @@ fn task_card_body(
             let e = t.error.clone().unwrap_or_else(|| l(cjk, "未知错误", "unknown error").to_string());
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(e).size(11.5).color(p.red)).truncate());
-            return reveal;
+            return (reveal, remove);
         }
         TaskStatus::Complete => {
             parts.push(human_size(t.downloaded));
@@ -1652,9 +1798,9 @@ fn task_card_body(
     }
     if !parts.is_empty() {
         ui.add_space(6.0);
-        ui.label(RichText::new(parts.join("  ·  ")).size(11.5).color(p.secondary));
+        ui.label(RichText::new(parts.join("  ·  ")).size(12.0).color(p.secondary));
     }
-    reveal
+    (reveal, remove)
 }
 
 /// Hand-drawn 5 px bar. `egui::ProgressBar` takes its trough colour from
