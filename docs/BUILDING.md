@@ -77,6 +77,23 @@ docker run --rm -v "$PWD":/volume -w /volume clux/muslrust:stable \
 
 不要直接编辑 PNG 或 `.ico`，它们会在下一次重建时被覆盖。
 
+## macOS .app
+
+完整版可以打成一个可双击的 bundle（不需要 Xcode，只用系统自带的 `iconutil` 与 `codesign`）：
+
+```bash
+cargo build --release --features full
+./scripts/pack-macos-app.sh                      # 装到 ~/Applications
+./scripts/pack-macos-app.sh --out /Applications  # 装到系统级
+```
+
+wrapper 里有两处是必须的，不是可选优化：
+
+- 无子命令时二进制打印帮助，但双击图标的意思是"打开窗口"，所以 wrapper 固定追加 `gui`；
+- 从 Finder 启动时工作目录是 `/`，默认的 `./downloads` 建不出来，所以 `--dir` 显式钉死（默认 `~/Downloads/hauler`，可用 `--work-dir` 改）。
+
+图标单独处理：macOS 的图标惯例是内容不铺满画布，所以 `logo-512.png` 会缩到 824/1024 再居中，否则并排系统图标时显大。
+
 ## 发布流程
 
 ```bash
