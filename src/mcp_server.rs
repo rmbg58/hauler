@@ -223,7 +223,7 @@ impl DownloadMcpServer {
 }
 
 // Keep the version literal in sync with Cargo.toml (the macro rejects expressions).
-#[tool_handler(name = "hauler", version = "0.2.5",
+#[tool_handler(name = "hauler", version = "0.2.6",
     instructions = "High-performance agent-native downloader. Multi-connection Range download with automatic mirror routing, optional BitTorrent/magnet support, auth headers, aggregate bandwidth caps (max_speed), reliable completion detection, and structured JSON output. GitHub repository and archive URLs are automatically routed to fast per-file repo mode when passed to download_submit; use download_repo only when you need an explicit token, ref or subdirectory override. Use download_submit then download_wait.")]
 impl ServerHandler for DownloadMcpServer {}
 

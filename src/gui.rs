@@ -186,6 +186,20 @@ fn install_fonts(ctx: &egui::Context) -> bool {
         }
     }
     let has_cjk = order.iter().any(|n| n == "cjk");
+    // One face for EVERY run: PingFang / Noto CJK carry Latin glyphs too. With
+    // the Latin face first, "默认连接数 16" is typeset in two faces and the
+    // digits sit a pixel off the Han baseline - which is exactly the "中文和
+    // 数字错位" the screenshots showed. Putting the CJK face first fixes all
+    // mixed-script rows at once, including modal labels and button text.
+    if has_cjk {
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let list = fonts.families.entry(family).or_default();
+            if let Some(pos) = list.iter().position(|n| n == "cjk") {
+                let name = list.remove(pos);
+                list.insert(0, name);
+            }
+        }
+    }
     // A family that starts with the Han face, for runs that mix Chinese and
     // digits. In `Proportional` the Latin face comes first, so "进行中 1" is set
     // in two different fonts: the digit lands about a pixel below the Han
@@ -294,7 +308,6 @@ fn l(cjk: bool, cn: &'static str, en: &'static str) -> &'static str {
 enum RemoveTarget {
     One(String),
     Many(Vec<String>),
-    Finished,
 }
 
 /// Deletion is two-step: removal of the record is the default, and deleting the
@@ -336,9 +349,8 @@ struct DownloadGui {
     speed_memo: std::collections::HashMap<String, StickySpeed>,
     /// Set by the remove buttons; never act on a delete without this dialog.
     pending_remove: Option<RemoveDialog>,
-    /// Batch-record mode: checkbox on every row, one confirmation for all.
-    batch_mode: bool,
-    batch_selected: std::collections::HashSet<String>,
+    /// Checkbox list inside the "Clear records" sheet. `None` = sheet closed.
+    batch_picker: Option<Vec<(String, bool, String)>>,
     /// Debug-build only: `HAULER_SNAPSHOT=/path.png` draws a few frames, dumps
     /// the framebuffer and exits. Reading the framebuffer through the renderer
     /// rather than the window server means documentation screenshots do not
@@ -381,8 +393,7 @@ impl DownloadGui {
             last_refresh: std::time::Instant::now() - Duration::from_secs(1),
             speed_memo: std::collections::HashMap::new(),
             pending_remove: None,
-            batch_mode: false,
-            batch_selected: std::collections::HashSet::new(),
+            batch_picker: None,
             #[cfg(debug_assertions)]
             snapshot: std::env::var("HAULER_SNAPSHOT").ok().map(|p| (PathBuf::from(p), 0)),
         };
@@ -439,27 +450,31 @@ impl DownloadGui {
         self.busy.lock().map(|b| *b).unwrap_or(false)
     }
 
-    fn add_download(&mut self) {
+    /// Submit every URL in the box (one per line). The common one-link case is
+    /// identical to before; multiple links share the connection/cap/token but
+    /// each gets its own derived output name.
+    fn add_downloads(&mut self) {
         let cjk = self.cjk;
-        let url = self.url_input.trim().to_string();
-        let out = self.output_input.trim().to_string();
-
-        if url.is_empty() {
-            self.set_status(l(cjk, "请先粘贴一个链接", "Paste a link first"));
+        let urls: Vec<String> = self
+            .url_input
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if urls.is_empty() {
+            self.set_status(l(cjk, "请先粘贴链接", "Paste a link first"));
             return;
         }
-        // Infer an output name from the URL so the common case needs one field,
-        // not two. The user can still override it under 高级选项.
-        let out = if out.is_empty() { derive_submission_output(&url) } else { out };
-        if out.is_empty() {
+        let out_override = self.output_input.trim().to_string();
+        if urls.len() > 1 && !out_override.is_empty() {
             self.set_status(l(
                 cjk,
-                "无法从链接推断文件名，请展开高级选项填写输出路径",
-                "Cannot infer a file name - expand Advanced and set the output path",
+                "多个链接不能共用一个输出路径，请清空「输出路径」",
+                "Multiple links cannot share one output path; clear the Save as field",
             ));
             return;
         }
-
         let cap = if self.speed_input.trim().is_empty() {
             None
         } else {
@@ -480,7 +495,6 @@ impl DownloadGui {
                 format!("Bearer {}", self.token_input.trim()),
             )]
         };
-
         let conn = self.connections;
         let app = self.app.clone();
         let status = self.status.clone();
@@ -488,33 +502,57 @@ impl DownloadGui {
         if let Ok(mut b) = busy.lock() {
             *b = true;
         }
-        self.set_status(l(cjk, "正在择优镜像…", "Choosing the fastest mirror…"));
+        self.set_status(format!(
+            "{} {}",
+            l(cjk, "正在提交", "Submitting"),
+            urls.len()
+        ));
 
-        // All network work happens off the UI thread.
+        // All network work happens off the UI thread. Each accepted task is
+        // started in its own task so one slow HEAD probe does not block others.
         self.rt.spawn(async move {
-            let msg = match app.submit(&url, &out, Some(conn), None, false, headers, cap, false).await {
-                Ok(r) => {
-                    let id = r.task_id.clone();
-                    let task_app = app.clone();
-                    let pending = status.clone();
-                    let busy2 = busy.clone();
-                    tokio::spawn(async move {
-                        let _ = task_app.start(&id).await;
-                        if let Ok(mut b) = busy2.lock() {
-                            *b = false;
-                        }
-                        if let Ok(mut s) = pending.lock() {
-                            *s = String::new();
-                        }
-                    });
-                    String::new()
+            let mut ok = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            for url in urls {
+                let out = if out_override.is_empty() {
+                    derive_submission_output(&url)
+                } else {
+                    out_override.clone()
+                };
+                if out.is_empty() {
+                    errors.push(format!("{}: no output name", url));
+                    continue;
                 }
-                Err(e) => {
-                    if let Ok(mut b) = busy.lock() {
-                        *b = false;
+                match app
+                    .submit(&url, &out, Some(conn), None, false, headers.clone(), cap, false)
+                    .await
+                {
+                    Ok(r) => {
+                        let id = r.task_id.clone();
+                        let task_app = app.clone();
+                        tokio::spawn(async move {
+                            let _ = task_app.start(&id).await;
+                        });
+                        ok += 1;
                     }
-                    format!("{}: {}", l(cjk, "提交失败", "Could not start"), e)
+                    Err(e) => errors.push(format!("{}: {}", url, e)),
                 }
+            }
+            if let Ok(mut b) = busy.lock() {
+                *b = false;
+            }
+            let msg = if errors.is_empty() {
+                format!("{} {} {}", l(cjk, "已添加", "Added"), ok, l(cjk, "个任务", "task(s)"))
+            } else {
+                format!(
+                    "{} {} {}，{} {}：{}",
+                    l(cjk, "已添加", "Added"),
+                    ok,
+                    l(cjk, "个任务", "task(s)"),
+                    errors.len(),
+                    l(cjk, "个失败", "failed"),
+                    errors[0]
+                )
             };
             if let Ok(mut s) = status.lock() {
                 *s = msg;
@@ -566,28 +604,8 @@ impl DownloadGui {
             }
             Err(e) => self.set_status(e.to_string()),
         }
-        self.batch_selected.clear();
-        self.batch_mode = false;
-        self.refresh();
-    }
-
-    /// Delete every terminal record in one go, which is what "清理" usually means.
-    fn clear_finished(&mut self, delete_file: bool) {
-        let app = self.app.clone();
-        match self.rt.block_on(app.remove(&[], true, delete_file)) {
-            Ok(v) => {
-                let n = v["removed"].as_u64().unwrap_or(0);
-                let d = v["deleted_files"].as_u64().unwrap_or(0);
-                self.selected = None;
-                let msg = if self.cjk {
-                    format!("已清除 {} 条已完成记录，删除 {} 个文件", n, d)
-                } else {
-                    format!("Cleared {} finished record(s), deleted {} file(s)", n, d)
-                };
-                self.set_status(msg);
-            }
-            Err(e) => self.set_status(e.to_string()),
-        }
+        self.batch_picker = None;
+        self.selected = None;
         self.refresh();
     }
 
@@ -598,7 +616,6 @@ impl DownloadGui {
         let tasks: Vec<&TaskResult> = match target {
             RemoveTarget::One(id) => self.tasks.iter().filter(|t| &t.task_id == id).collect(),
             RemoveTarget::Many(ids) => self.tasks.iter().filter(|t| ids.contains(&t.task_id)).collect(),
-            RemoveTarget::Finished => self.tasks.iter().filter(|t| t.status.is_terminal()).collect(),
         };
         tasks
             .iter()
@@ -648,11 +665,6 @@ impl DownloadGui {
                         } else {
                             format!("Only the {} selected records are removed. Downloaded files stay on disk by default.", ids.len())
                         },
-                        RemoveTarget::Finished => l(
-                            cjk,
-                            "只删除已结束任务的记录，已下载的文件默认保留在磁盘上。",
-                            "Only finished task records are removed. Downloaded files stay on disk by default.",
-                        ).to_string(),
                     };
                     ui.label(RichText::new(intro).size(12.5).color(p.secondary));
                     ui.add_space(6.0);
@@ -704,13 +716,13 @@ impl DownloadGui {
 
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if ui.button(l(cjk, "取消", "Cancel")).clicked() {
+                if action_button(ui, &p, l(cjk, "取消", "Cancel"), 30.0, ButtonStyle::Quiet, true).clicked() {
                     action = Some(Action::Close);
                 }
                 match &dialog {
                     RemoveDialog::Choose { .. } => {
                         // The safe choice is also the primary and first action.
-                        if primary_button(ui, &p, l(cjk, "只删记录", "Records only"), true).clicked() {
+                        if action_button(ui, &p, l(cjk, "只删记录", "Records only"), 30.0, ButtonStyle::Primary, true).clicked() {
                             action = Some(Action::Apply(target.clone(), false));
                         }
                         if !files.is_empty()
@@ -726,7 +738,7 @@ impl DownloadGui {
                         }
                     }
                     RemoveDialog::ConfirmFiles { .. } => {
-                        if ui.button(l(cjk, "返回", "Back")).clicked() {
+                        if action_button(ui, &p, l(cjk, "返回", "Back"), 30.0, ButtonStyle::Quiet, true).clicked() {
                             action = Some(Action::Show(RemoveDialog::Choose {
                                 target: target.clone(),
                             }));
@@ -755,10 +767,112 @@ impl DownloadGui {
                 match t {
                     RemoveTarget::One(id) => self.remove_task(id, delete_file),
                     RemoveTarget::Many(ids) => self.remove_many(ids, delete_file),
-                    RemoveTarget::Finished => self.clear_finished(delete_file),
                 }
             }
             None => {}
+        }
+    }
+
+    /// One sheet replaces the old "batch mode". Clicking 清除记录 opens the
+    /// list with everything selected; untick what to keep, then either remove
+    /// records (safe) or go through the file-deletion confirmation.
+    fn draw_batch_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut rows) = self.batch_picker.clone() else { return };
+        let p = self.p.clone();
+        let cjk = self.cjk;
+        let mut cancel = false;
+        let mut records = false;
+        let mut files = false;
+        let mut select_all: Option<bool> = None;
+        let selected = rows.iter().filter(|r| r.1).count();
+        let ids: Vec<String> = rows.iter().filter(|r| r.1).map(|r| r.0.clone()).collect();
+        let file_count = self.removable_files(&RemoveTarget::Many(ids.clone())).len();
+
+        egui::Modal::new(egui::Id::new("hauler-clear-records")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(
+                RichText::new(l(cjk, "清除记录", "Clear records"))
+                    .size(16.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(l(
+                    cjk,
+                    "勾选要删除的记录，文件默认保留。",
+                    "Tick the records to remove. Files are kept by default.",
+                ))
+                .size(12.5)
+                .color(p.secondary),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if action_button(ui, &p, l(cjk, "全选", "Select all"), 26.0, ButtonStyle::Quiet, true).clicked() {
+                    select_all = Some(true);
+                }
+                if action_button(ui, &p, l(cjk, "全不选", "Select none"), 26.0, ButtonStyle::Quiet, true).clicked() {
+                    select_all = Some(false);
+                }
+                ui.label(RichText::new(format!("{} / {}", selected, rows.len())).size(12.0).color(p.secondary));
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for row in &mut rows {
+                        ui.checkbox(&mut row.1, &row.2);
+                    }
+                });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if action_button(ui, &p, l(cjk, "取消", "Cancel"), 30.0, ButtonStyle::Quiet, true).clicked() {
+                    cancel = true;
+                }
+                let label = if cjk {
+                    format!("删除所选记录 ({})", selected)
+                } else {
+                    format!("Delete records ({})", selected)
+                };
+                if action_button(ui, &p, &label, 30.0, ButtonStyle::Primary, selected > 0).clicked() {
+                    records = true;
+                }
+                if file_count > 0
+                    && action_button(
+                        ui,
+                        &p,
+                        l(cjk, "同时删除文件…", "Also delete files…"),
+                        30.0,
+                        ButtonStyle::Danger,
+                        selected > 0,
+                    )
+                    .clicked()
+                {
+                    files = true;
+                }
+            });
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.batch_picker = None;
+            return;
+        }
+        if let Some(v) = select_all {
+            for row in &mut rows {
+                row.1 = v;
+            }
+            self.batch_picker = Some(rows);
+        }
+        if records {
+            self.remove_many(ids, false);
+        } else if files {
+            self.batch_picker = None;
+            self.pending_remove = Some(RemoveDialog::ConfirmFiles {
+                target: RemoveTarget::Many(ids),
+            });
         }
     }
 
@@ -845,10 +959,10 @@ impl DownloadGui {
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if ui.button(l(cjk, "取消", "Cancel")).clicked() {
+                if action_button(ui, &p, l(cjk, "取消", "Cancel"), 30.0, ButtonStyle::Quiet, true).clicked() {
                     cancel = true;
                 }
-                if primary_button(ui, &p, l(cjk, "保存", "Save"), true).clicked() {
+                if action_button(ui, &p, l(cjk, "保存", "Save"), 30.0, ButtonStyle::Primary, true).clicked() {
                     save = true;
                 }
             });
@@ -931,87 +1045,115 @@ impl DownloadGui {
 
 // ------------------------------------------------------------------ painting
 
-/// Tiny hand-drawn glyphs. No icon font: the CJK fallback font has no gear or
-/// bin glyph, and a missing glyph here would look like a broken square.
-#[derive(Clone, Copy)]
-enum Icon {
-    Settings,
-    Trash,
-}
+// ------------------------------------------------------------------ painting
 
-fn icon_button(ui: &mut egui::Ui, p: &Palette, icon: Icon, size: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(size, size), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), p.control_hover);
-    }
+/// A filled gear (eight teeth + a ring), not the "sun with rays" outline that
+/// read as a brightness control in the first screenshot.
+fn gear_button(ui: &mut egui::Ui, p: &Palette, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let c = if resp.hovered() { p.text } else { p.secondary };
     let center = rect.center();
     let s = size / 28.0;
-    let stroke = egui::Stroke::new(1.5 * s, c);
-    match icon {
-        Icon::Settings => {
-            let r = 5.6 * s;
-            ui.painter().circle_stroke(center, r, stroke);
-            ui.painter().circle_stroke(center, 2.1 * s, stroke);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::TAU / 8.0;
-                let d = Vec2::new(a.cos(), a.sin());
-                ui.painter().line_segment(
-                    [center + d * (r + 1.6 * s), center + d * (r + 4.2 * s)],
-                    stroke,
-                );
-            }
-        }
-        Icon::Trash => {
-            let body = egui::Rect::from_center_size(center + Vec2::new(0.0, 1.0 * s), Vec2::new(11.0 * s, 12.0 * s));
-            ui.painter().rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
-            ui.painter().line_segment(
-                [egui::pos2(body.left() - 2.0 * s, body.top()), egui::pos2(body.right() + 2.0 * s, body.top())],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [egui::pos2(center.x - 3.0 * s, body.top() - 2.0 * s), egui::pos2(center.x + 3.0 * s, body.top() - 2.0 * s)],
-                stroke,
-            );
-            for i in 1..3 {
-                let x = body.left() + (i as f32) * body.width() / 3.0;
-                ui.painter().line_segment(
-                    [egui::pos2(x, body.top() + 2.0 * s), egui::pos2(x, body.bottom() - 2.0 * s)],
-                    stroke,
-                );
-            }
-        }
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0 + std::f32::consts::FRAC_PI_8;
+        let d = Vec2::new(a.cos(), a.sin());
+        let t = Vec2::new(-d.y, d.x);
+        let inner = center + d * (5.3 * s);
+        let outer = center + d * (8.4 * s);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![inner + t * 1.8 * s, outer + t * 1.5 * s, outer - t * 1.5 * s, inner - t * 1.8 * s],
+            c,
+            Stroke::NONE,
+        ));
     }
+    ui.painter().circle_filled(center, 6.3 * s, c);
+    ui.painter().circle_filled(center, 2.6 * s, p.surface);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
 }
 
-/// Filled accent button - the single primary action in the window.
-fn primary_button(ui: &mut egui::Ui, p: &Palette, text: &str, enabled: bool) -> egui::Response {
-    let fg = if enabled { Color32::WHITE } else { p.tertiary };
+/// Circular delete affordance. The rectangle is allocated even when hidden, so
+/// revealing it on hover NEVER moves "Open" or the status text.
+fn hover_delete(ui: &mut egui::Ui, p: &Palette, visible: bool, size: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::splat(size),
+        if visible { Sense::click() } else { Sense::hover() },
+    );
+    if !visible {
+        return false;
+    }
+    let c = p.control;
+    ui.painter().circle_filled(
+        rect.center(),
+        size * 0.5,
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150),
+    );
+    let st = Stroke::new(1.8_f32, p.red);
+    let r = size * 0.22;
+    ui.painter().line_segment(
+        [rect.center() + Vec2::new(-r, -r), rect.center() + Vec2::new(r, r)],
+        st,
+    );
+    ui.painter().line_segment(
+        [rect.center() + Vec2::new(r, -r), rect.center() + Vec2::new(-r, r)],
+        st,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+#[derive(Clone, Copy)]
+enum ButtonStyle {
+    Primary,
+    Quiet,
+    Danger,
+}
+
+/// One button implementation for the whole window: fixed height, vertically
+/// centred text, no `small_button` clipping its glyphs.
+fn action_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    text: &str,
+    height: f32,
+    style: ButtonStyle,
+    enabled: bool,
+) -> egui::Response {
+    let fg = match style {
+        ButtonStyle::Quiet => p.text,
+        _ => Color32::WHITE,
+    };
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(13.5), fg);
-    let size = Vec2::new(galley.size().x + 30.0, 32.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-
+        .layout_no_wrap(text.to_owned(), FontId::proportional(12.5), fg);
+    let size = Vec2::new(galley.size().x + 22.0, height);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let fill = if !enabled {
         p.control
-    } else if resp.is_pointer_button_down_on() {
-        p.accent.gamma_multiply(0.80)
-    } else if resp.hovered() {
-        p.accent.gamma_multiply(0.92)
     } else {
-        p.accent
+        match style {
+            ButtonStyle::Primary => {
+                if resp.is_pointer_button_down_on() { p.accent.gamma_multiply(0.8) }
+                else if resp.hovered() { p.accent.gamma_multiply(0.92) }
+                else { p.accent }
+            }
+            ButtonStyle::Quiet => {
+                if resp.hovered() { p.control_hover } else { p.control }
+            }
+            ButtonStyle::Danger => {
+                if resp.hovered() { p.red } else { p.red.gamma_multiply(0.82) }
+            }
+        }
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().galley(
         rect.center() - galley.size() * 0.5,
         galley,
-        fg,
+        if enabled { fg } else { p.tertiary },
     );
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1053,6 +1195,28 @@ fn field(
             egui::StrokeKind::Inside,
         );
     }
+    inner.inner
+}
+
+/// Same "well" as `field`, but multi-line so one paste can hold several URLs.
+fn multiline_field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    width: f32,
+    hint: &str,
+) -> egui::Response {
+    let inner = egui::Frame::NONE
+        .fill(p.field)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let te = egui::TextEdit::multiline(buf)
+                .frame(false)
+                .desired_width(width)
+                .hint_text(RichText::new(hint).color(p.tertiary));
+            ui.add_sized(Vec2::new(width, 38.0), te)
+        });
     inner.inner
 }
 
@@ -1105,43 +1269,21 @@ fn stat_row(
     total: usize,
     finished: usize,
     cjk: bool,
-    batch_mode: bool,
-    selected: usize,
-) -> (bool, bool, bool) {
-    let mut clear = false;
-    let mut toggle_batch = false;
-    let mut clear_selected = false;
+) -> bool {
+    let mut open_picker = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        // Built right to left: the visual order is the reverse of this.
-        if batch_mode && selected > 0 {
-            if ui.small_button(RichText::new(format!("{} ({})", l(cjk, "删除所选", "Delete"), selected))
-                .size(11.5)
-                .color(p.text)).clicked()
-            {
-                clear_selected = true;
-            }
-            ui.add_space(12.0);
-        }
-        if ui.small_button(RichText::new(if batch_mode {
-            l(cjk, "退出批量", "Done")
-        } else {
-            l(cjk, "批量", "Batch")
-        }).size(11.5).color(p.secondary)).clicked()
-        {
-            toggle_batch = true;
-        }
-        ui.add_space(12.0);
         if finished > 0 {
-            let b = RichText::new(l(cjk, "清除已完成", "Clear finished"))
-                .size(11.5)
-                .color(p.secondary);
-            if ui.small_button(b).on_hover_text(l(
-                cjk,
-                "删除已完成、已失败、已取消的任务记录（文件默认保留，可确认后一并删除）",
-                "Remove finished, failed and canceled records (files kept by default; optional confirmation to delete)",
-            )).clicked()
+            // One button covers both jobs: delete every finished record, or
+            // untick a few and delete the rest. No separate mode to enter.
+            if action_button(ui, p, l(cjk, "清除记录", "Clear records"), 26.0, ButtonStyle::Quiet, true)
+                .on_hover_text(l(
+                    cjk,
+                    "勾选要删除的记录；文件默认保留，可再确认一并删除",
+                    "Pick which records to remove; files are kept unless you confirm otherwise",
+                ))
+                .clicked()
             {
-                clear = true;
+                open_picker = true;
             }
             ui.add_space(12.0);
         }
@@ -1157,7 +1299,7 @@ fn stat_row(
             stat(ui, l(cjk, "进行中", "active"), p.tertiary);
         }
     });
-    (clear, toggle_batch, clear_selected)
+    open_picker
 }
 
 /// Sort weight for the task list: live work first, finished work last.
@@ -1253,42 +1395,50 @@ impl eframe::App for DownloadGui {
                     .inner_margin(Margin::symmetric(24, 18)),
             )
             .show(ctx, |ui| {
-                // No in-app wordmark: macOS already puts "hauler" in the title
-                // bar. Repeating it ate 40 px of height for no information.
+                // One compact row: gear + link box + Add. The old layout spent
+                // a full 56 px line on a lonely settings button.
+                let url_count = self
+                    .url_input
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count();
                 ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, &p, Icon::Settings, 26.0)
-                            .on_hover_text(l(cjk, "设置", "Settings"))
-                            .clicked()
-                        {
-                            self.settings_draft = Some(self.settings.clone());
-                            self.settings_error = None;
-                        }
-                    });
-                });
-                ui.add_space(14.0);
-
-                ui.horizontal(|ui| {
-                    let w = ui.available_width() - 96.0;
-                    let resp = field(
+                    if gear_button(ui, &p, 26.0)
+                        .on_hover_text(l(cjk, "设置", "Settings"))
+                        .clicked()
+                    {
+                        self.settings_draft = Some(self.settings.clone());
+                        self.settings_error = None;
+                    }
+                    ui.add_space(10.0);
+                    let w = ui.available_width() - 96.0 - 36.0;
+                    let resp = multiline_field(
                         ui,
                         &p,
                         &mut self.url_input,
                         w,
-                        l(cjk, "粘贴链接，回车开始", "Paste a link, press Enter"),
-                        false,
+                        l(
+                            cjk,
+                            "每行一个链接，⌘/Ctrl + 回车添加",
+                            "One link per line, Cmd/Ctrl+Enter to add",
+                        ),
                     );
-                    let enter = resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && !busy;
+                    let enter = ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter) && (i.modifiers.command || i.modifiers.ctrl)
+                    }) && !busy;
+                    let _ = resp;
                     ui.add_space(4.0);
                     let label = if busy {
-                        l(cjk, "准备中…", "Starting…")
+                        l(cjk, "准备中…", "Starting…").to_string()
+                    } else if url_count > 1 {
+                        format!("{} {}", l(cjk, "添加", "Add"), url_count)
                     } else {
-                        l(cjk, "添加", "Add")
+                        l(cjk, "添加", "Add").to_string()
                     };
-                    if primary_button(ui, &p, label, !busy).clicked() || enter {
-                        self.add_download();
+                    if action_button(ui, &p, &label, 52.0, ButtonStyle::Primary, !busy).clicked()
+                        || enter
+                    {
+                        self.add_downloads();
                     }
                 });
 
@@ -1394,19 +1544,19 @@ impl eframe::App for DownloadGui {
                         let Some(t) = sel else { return };
                         let st = t.status.clone();
                         if matches!(st, TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending) {
-                            if ui.button(l(cjk, "取消", "Cancel")).clicked() {
+                            if action_button(ui, &p, l(cjk, "取消", "Cancel"), 28.0, ButtonStyle::Quiet, true).clicked() {
                                 self.action_on_selected("cancel");
                             }
                         }
                         if st == TaskStatus::Active {
-                            if ui.button(l(cjk, "暂停", "Pause")).clicked() {
+                            if action_button(ui, &p, l(cjk, "暂停", "Pause"), 28.0, ButtonStyle::Quiet, true).clicked() {
                                 self.action_on_selected("pause");
                             }
                         }
                         if matches!(
                             st,
                             TaskStatus::Paused | TaskStatus::Pending | TaskStatus::Error | TaskStatus::Canceled
-                        ) && ui.button(l(cjk, "继续", "Resume")).clicked()
+                        ) && action_button(ui, &p, l(cjk, "继续", "Resume"), 28.0, ButtonStyle::Quiet, true).clicked()
                         {
                             self.action_on_selected("start");
                         }
@@ -1455,9 +1605,7 @@ impl eframe::App for DownloadGui {
                             .iter()
                             .filter(|t| t.status.is_terminal())
                             .count();
-                        let mut clear = false;
-                        let mut toggle_batch = false;
-                        let mut clear_selected = false;
+                        let mut open_picker = false;
                         // Section header and count share one row, laid out on the
                         // same optical column as the cards (20 px inset each side)
                         // instead of floating in the window chrome. Both sides are
@@ -1474,32 +1622,32 @@ impl eframe::App for DownloadGui {
                                             .color(p.tertiary)
                                             .family(FontFamily::Name(CJK_UI.into())),
                                     );
-                                    (clear, toggle_batch, clear_selected) = stat_row(
+                                    open_picker = stat_row(
                                         ui,
                                         &p,
                                         active,
                                         self.tasks.len(),
                                         finished,
                                         cjk,
-                                        self.batch_mode,
-                                        self.batch_selected.len(),
                                     );
                                 });
                             });
                         });
-                        if clear {
-                            self.pending_remove = Some(RemoveDialog::Choose {
-                                target: RemoveTarget::Finished,
-                            });
-                        }
-                        if toggle_batch {
-                            self.batch_mode = !self.batch_mode;
-                            self.batch_selected.clear();
-                        }
-                        if clear_selected && !self.batch_selected.is_empty() {
-                            self.pending_remove = Some(RemoveDialog::Choose {
-                                target: RemoveTarget::Many(self.batch_selected.iter().cloned().collect()),
-                            });
+                        if open_picker {
+                            self.batch_picker = Some(
+                                self.tasks
+                                    .iter()
+                                    .filter(|t| t.status.is_terminal())
+                                    .map(|t| {
+                                        let label = format!(
+                                            "{}  ·  {}",
+                                            file_name(&t.path),
+                                            status_text(&t.status, cjk)
+                                        );
+                                        (t.task_id.clone(), true, label)
+                                    })
+                                    .collect(),
+                            );
                         }
                         ui.add_space(6.0);
 
@@ -1525,7 +1673,6 @@ impl eframe::App for DownloadGui {
                             let mut card_rect = egui::Rect::NOTHING;
                             let mut reveal = false;
                             let mut remove = false;
-                            let mut checked = self.batch_selected.contains(&t.task_id);
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
                                 let width = ui.available_width() - 20.0;
@@ -1544,8 +1691,6 @@ impl eframe::App for DownloadGui {
                                                 cjk,
                                                 self.speed_memo.get(&t.task_id),
                                                 hovered,
-                                                self.batch_mode,
-                                                &mut checked,
                                             );
                                         });
                                     card_rect = frame.response.rect;
@@ -1579,13 +1724,6 @@ impl eframe::App for DownloadGui {
                                     clicked = Some(t.task_id.clone());
                                 }
                             }
-                            if checked != self.batch_selected.contains(&t.task_id) {
-                                if checked {
-                                    self.batch_selected.insert(t.task_id.clone());
-                                } else {
-                                    self.batch_selected.remove(&t.task_id);
-                                }
-                            }
                             if remove {
                                 self.pending_remove = Some(RemoveDialog::Choose {
                                     target: RemoveTarget::One(t.task_id.clone()),
@@ -1606,6 +1744,7 @@ impl eframe::App for DownloadGui {
             });
 
         self.draw_remove_dialog(ctx);
+        self.draw_batch_dialog(ctx);
         self.draw_settings(ctx);
     }
 }
@@ -1638,8 +1777,6 @@ fn task_card_body(
     cjk: bool,
     sticky: Option<&StickySpeed>,
     hovered: bool,
-    batch_mode: bool,
-    checked: &mut bool,
 ) -> (bool, bool) {
     let mut reveal = false;
     let mut remove = false;
@@ -1652,14 +1789,6 @@ fn task_card_body(
     let done = t.status == TaskStatus::Complete;
 
     ui.horizontal(|ui| {
-        if batch_mode {
-            ui.add_enabled(
-                t.status != TaskStatus::Active,
-                egui::Checkbox::new(checked, ""),
-            )
-            .on_hover_text(l(cjk, "选中此记录", "Select this record"));
-            ui.add_space(4.0);
-        }
         // Status dot instead of an icon font: no glyph dependency.
         let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.5, status_color(&t.status, p));
@@ -1673,12 +1802,7 @@ fn task_card_body(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Delete lives on the record itself, revealed only while hovered so
             // a finished list stays quiet. Still goes through the same confirm.
-            if hovered
-                && t.status.is_terminal()
-                && icon_button(ui, &p, Icon::Trash, 22.0)
-                    .on_hover_text(l(cjk, "删除这条记录", "Remove this record"))
-                    .clicked()
-            {
+            if hover_delete(ui, &p, hovered && t.status.is_terminal(), 24.0) {
                 remove = true;
             }
             if hovered {
@@ -1687,8 +1811,7 @@ fn task_card_body(
             // The folder action belongs to THIS record, not behind a selection
             // + bottom-toolbar round trip.
             if done
-                && ui
-                    .small_button(l(cjk, "打开", "Open"))
+                && action_button(ui, p, l(cjk, "打开", "Open"), 26.0, ButtonStyle::Quiet, true)
                     .on_hover_text(l(
                         cjk,
                         "在文件夹中显示已下载的内容",

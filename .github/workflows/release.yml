@@ -9,6 +9,15 @@ on:
 permissions:
   contents: write
 
+# Four macOS jobs need a macOS runner each. GitHub only grants a small number
+# of concurrent macOS runners to a personal account, so overlapping tag builds
+# leave some jobs queued long enough to be cancelled (v0.2.2 - v0.2.5 had no
+# release for exactly this reason). Let one release finish before the next one
+# starts; a new tag must not cancel an in-progress publish either.
+concurrency:
+  group: hauler-release
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build ${{ matrix.artifact }}
