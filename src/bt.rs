@@ -21,7 +21,7 @@ const METADATA_TIMEOUT_SECS: u64 = 90;
 #[cfg(feature = "bt")]
 pub async fn start(engine: &Engine, id: &str) -> Result<TaskMeta> {
     use librqbit::{AddTorrent, Session};
-    use tracing::info;
+    use tracing::{info, warn};
 
     let meta = engine.get(id).await?;
     if meta.kind != TaskKind::Torrent {
@@ -79,10 +79,19 @@ pub async fn start(engine: &Engine, id: &str) -> Result<TaskMeta> {
     let ticker = {
         let engine = engine.clone();
         let handle = handle.clone();
+        let session = session.clone();
         let tid = id.to_string();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                // Pause/cancel issued by another process lives only in tasks.json.
+                // Without a disk sync the torrent would keep running against an
+                // explicit stop, exactly like the repo worker used to.
+                engine.sync().await;
+                if !engine.is_active(&tid).await {
+                    let _ = session.pause(&handle).await;
+                    break;
+                }
                 let st = handle.stats();
                 let bps = st.live.as_ref().map(|l| l.download_speed.as_bytes()).unwrap_or(0);
                 let eta = if st.total_bytes > st.progress_bytes && bps > 0 {
@@ -153,7 +162,7 @@ pub async fn start(engine: &Engine, id: &str) -> Result<TaskMeta> {
     }
 
     if meta.sha256.is_some() {
-        tracing::warn!(task_id = %id, "sha256 is ignored for torrent tasks (multi-file payload)");
+        warn!(task_id = %id, "sha256 is ignored for torrent tasks (multi-file payload)");
     }
     engine.mark_complete(id, None).await?;
     engine.get(id).await
