@@ -10,6 +10,7 @@
 //! read does not stall a whole second, while still keeping the 1-second average
 //! honest.
 use anyhow::{bail, Result};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -22,75 +23,128 @@ fn burst_capacity(rate: f64) -> f64 {
     (rate * 0.5).max(64.0 * 1024.0).min(rate)
 }
 
-/// Cheap-to-clone handle. `None` inside = unlimited (zero-cost fast path).
+/// Cheap-to-clone handle shared by every chunk of one task.
+///
+/// `rate == 0` means unlimited (zero-cost fast path in `acquire`). The rate is
+/// an atomic so the GUI's speed slider can retune a RUNNING task without
+/// restarting it: `set_rate` writes the atomic, and the next read sees it.
+/// Capacity is recomputed from the new rate under the state lock so a switch
+/// from turbo to 512K cannot leave a 5 MB burst in the bucket.
 #[derive(Clone)]
 pub struct Limiter {
-    inner: Option<Arc<Bucket>>,
+    inner: Arc<Bucket>,
+    /// Process-wide override driven by the GUI speed slider. `-1` = disabled
+    /// (use the task's own rate); `0` = unlimited; `>0` = bytes/sec cap. Every
+    /// clone of a task's limiter shares this arc, so one store retunes all
+    /// running chunks on their next `acquire` without restarting anything.
+    global: Option<Arc<AtomicI64>>,
 }
 
 struct Bucket {
-    rate: f64,
-    capacity: f64,
+    rate: AtomicU64,
     state: Mutex<State>,
 }
 
 struct State {
     tokens: f64,
     last: Instant,
+    capacity: f64,
 }
 
 impl Limiter {
+    #[allow(dead_code)] // public API + used by tests
     pub fn unlimited() -> Self {
-        Self { inner: None }
+        Self::new(0)
     }
 
     /// `bytes_per_sec == 0` means unlimited.
     pub fn new(bytes_per_sec: u64) -> Self {
-        if bytes_per_sec == 0 {
-            return Self::unlimited();
-        }
-        let rate = bytes_per_sec as f64;
-        let capacity = burst_capacity(rate);
+        Self::with_global(bytes_per_sec, None)
+    }
+
+    /// Attach a process-wide slider override. Shared across all clones.
+    pub fn with_global(bytes_per_sec: u64, global: Option<Arc<AtomicI64>>) -> Self {
+        let cap = burst_capacity(bytes_per_sec as f64);
         Self {
-            inner: Some(Arc::new(Bucket {
-                rate,
-                capacity,
-                state: Mutex::new(State { tokens: capacity, last: Instant::now() }),
-            })),
+            inner: Arc::new(Bucket {
+                rate: AtomicU64::new(bytes_per_sec),
+                state: Mutex::new(State { tokens: cap, last: Instant::now(), capacity: cap }),
+            }),
+            global,
         }
     }
 
     pub fn from_option(bytes_per_sec: Option<u64>) -> Self {
-        match bytes_per_sec {
-            Some(n) if n > 0 => Self::new(n),
-            _ => Self::unlimited(),
-        }
+        Self::new(bytes_per_sec.unwrap_or(0))
     }
 
     pub fn is_limited(&self) -> bool {
-        self.inner.is_some()
+        self.rate() > 0
+    }
+
+    /// Effective cap: the slider wins when set, else the task's own cap.
+    pub fn rate(&self) -> u64 {
+        if let Some(g) = self.global.as_ref() {
+            let v = g.load(Ordering::Relaxed);
+            if v >= 0 {
+                return v as u64;
+            }
+        }
+        self.inner.rate.load(Ordering::Relaxed)
+    }
+
+    /// Retune in place. Safe from any thread; takes effect on the next read.
+    /// Tokens are clamped to the new burst so throttling down is immediate.
+    #[allow(dead_code)] // public API + used by tests
+    pub fn set_rate(&self, bytes_per_sec: u64) {
+        self.inner.rate.store(bytes_per_sec, Ordering::Relaxed);
+        if let Ok(mut st) = self.inner.state.try_lock() {
+            st.capacity = burst_capacity(bytes_per_sec as f64);
+            st.tokens = st.tokens.min(st.capacity);
+            st.last = Instant::now();
+        }
     }
 
     /// Consume `n` bytes, sleeping as long as the bucket needs to refill.
     /// Safe to call from many tasks concurrently; the aggregate is enforced.
     pub async fn acquire(&self, n: u64) {
-        let Some(b) = self.inner.as_ref() else { return };
         if n == 0 {
             return;
         }
+        let rate = self.rate();
+        if rate == 0 {
+            return;
+        }
+        let b = &self.inner;
         // A read larger than the burst capacity would never be satisfied in one
-        // go, so split it into capacity-sized slices.
+        // go, so split it into capacity-sized slices. Cap the slice against the
+        // CURRENT rate: a stale larger capacity would let one read take longer
+        // than a second at a newly lowered rate.
+        let cap = burst_capacity(rate as f64).max(1.0) as u64;
         let mut left = n;
         while left > 0 {
-            let take = left.min(b.capacity as u64).max(1);
-            b.consume(take as f64).await;
+            let take = left.min(cap).max(1);
+            b.consume(take as f64, rate).await;
             left -= take;
+            // Honour a slider change between slices without recursion.
+            let now_rate = self.rate();
+            if now_rate != rate {
+                let rest = left;
+                if rest > 0 {
+                    Box::pin(self.acquire(rest)).await;
+                }
+                return;
+            }
         }
     }
 }
 
 impl Bucket {
-    async fn consume(&self, n: f64) {
+    async fn consume(&self, n: f64, rate: u64) {
+        if rate == 0 {
+            return;
+        }
+        let rate_f = rate as f64;
         loop {
             // Compute how long to wait while holding the lock, then release it
             // BEFORE sleeping - holding it across a sleep would serialise every
@@ -100,13 +154,14 @@ impl Bucket {
                 let now = Instant::now();
                 let elapsed = now.duration_since(st.last).as_secs_f64();
                 st.last = now;
-                st.tokens = (st.tokens + elapsed * self.rate).min(self.capacity);
+                st.capacity = burst_capacity(rate_f);
+                st.tokens = (st.tokens + elapsed * rate_f).min(st.capacity);
                 if st.tokens >= n {
                     st.tokens -= n;
                     return;
                 }
                 let deficit = n - st.tokens;
-                Duration::from_secs_f64(deficit / self.rate)
+                Duration::from_secs_f64(deficit / rate_f)
             };
             tokio::time::sleep(wait).await;
         }
@@ -240,5 +295,25 @@ mod tests {
     async fn unlimited_never_blocks() {
         let l = Limiter::unlimited();
         l.acquire(1 << 40).await; // returns immediately
+    }
+
+    #[tokio::test]
+    async fn set_rate_retunes_a_running_limiter() {
+        let l = Limiter::new(10 * 1024 * 1024);
+        assert!(l.is_limited());
+        // Turbo then throttle down: the burst must shrink with the rate.
+        l.set_rate(0);
+        assert!(!l.is_limited());
+        let start = Instant::now();
+        l.acquire(1 << 20).await;
+        assert!(start.elapsed().as_secs_f64() < 0.2, "unlimited acquire stalled");
+        l.set_rate(512 * 1024);
+        assert!(l.is_limited());
+        let start = Instant::now();
+        l.acquire(512 * 1024).await;
+        assert!(
+            start.elapsed().as_secs_f64() > 0.15,
+            "throttle-down did not take effect"
+        );
     }
 }

@@ -1,39 +1,71 @@
 //! Optional lightweight GUI (feature "gui"). Agent scenarios never compile this module.
 //!
-//! Design: macOS / Apple HIG. Three rules drive the layout:
+//! Design: a quiet, native-feeling macOS surface. Three rules shape it:
 //!
-//!   1. **Hierarchy by weight and colour, not by boxes.** One primary action
-//!      (filled accent button), everything else is quiet. Secondary fields
-//!      (connections / rate limit / token) are hidden behind one disclosure row
-//!      so the default state is three controls, not seven.
-//!   2. **Show decisions, not internals.** A task row leads with the file name
-//!      and its state; the task id, the mirror list and the byte counters that
-//!      nobody acts on are demoted to a tooltip. A number earns its place only if
-//!      it changes what you would do next.
-//!   3. **Space is the separator.** Cards on a grouped background, one hairline
-//!      between chrome and content - no nested bordered boxes.
+//!   1. **One list, one primary action.** A sidebar carries the brand, the
+//!      live throughput, the status filters and the speed switch; the main
+//!      column holds the composer (the only filled button) and one task card
+//!      whose rows keep every fact in the same column. Hierarchy comes from
+//!      surface, hairline and weight - there are no boxes inside boxes.
+//!   2. **Never rely on egui's cross-axis centring.** `Align::Center` inside a
+//!      scroll area (infinite height) top-aligns the widget, which is how the
+//!      row checkboxes once ended up beside the wrong card. Every row here is
+//!      an explicit, fixed-height `Rect`; cells are child `Ui`s bound to that
+//!      finite rect, so "centre" means the centre of the row.
+//!   3. **Never block the UI thread on the network.** `submit()` runs HEAD
+//!      probes to rank mirrors; doing that inside `update()` freezes the
+//!      window. Every network call is spawned onto the tokio runtime.
 //!
-//! Two platform traps this module has to handle, both learned the hard way:
+//! Platform traps this module has to handle, each learned the hard way:
 //!
-//!   * **CJK glyphs.** egui's bundled fonts contain no Han characters at all, so
-//!     Chinese renders as tofu unless a CJK face is installed explicitly. We load
-//!     SF Pro for Latin and a system CJK face for Han, then fall back to English
-//!     labels if no CJK face exists.
-//!   * **Never block the UI thread on the network.** `submit()` runs HEAD probes
-//!     to rank mirrors; doing that inside `update()` freezes the window. Every
-//!     network call is spawned onto the tokio runtime.
+//!   * **CJK glyphs.** egui's bundled fonts contain no Han characters at all,
+//!     so Chinese renders as tofu unless a CJK face is installed explicitly. We
+//!     load SF Pro for Latin and a system CJK face for Han, then fall back to
+//!     English labels if no CJK face exists.
+//!   * **egui's stock widgets pick their own colours.** A checkbox paints
+//!     `WidgetVisuals::bg_fill` and a menu button paints `weak_bg_fill`; styling
+//!     only one of the two leaves bright white squares in dark mode. The five
+//!     widget states are styled completely, and everything user-facing is drawn
+//!     by the helpers in this file anyway.
 use crate::app::App;
 use crate::model::{TaskResult, TaskStatus};
 use crate::naming::derive_submission_output;
 use crate::ratelimit::parse_speed;
-use crate::settings::{Settings, Theme};
+use crate::settings::{ExistingFile, Language, RemoveAction, Settings, SpeedProfile, Theme};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
-    Stroke, TextStyle, Vec2,
+    self, pos2, vec2, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+// ------------------------------------------------------------------ metrics
+
+// ------------------------------------------------------------------ metrics
+
+const WIN_W: f32 = 1000.0;
+const WIN_H: f32 = 680.0;
+const WIN_MIN_W: f32 = 860.0;
+const WIN_MIN_H: f32 = 580.0;
+/// Horizontal margin between the window edge and the main content.
+const EDGE: i8 = 20;
+const BTN_H: f32 = 36.0;
+/// Fixed navigation column on the left.
+const SIDEBAR_W: f32 = 216.0;
+/// Task rows are all exactly this tall, so a finished row and a row with a
+/// progress bar occupy the same space and nothing reflows.
+const ROW_H: f32 = 68.0;
+const HEAD_H: f32 = 32.0;
+/// Column pitch, left to right: checkbox, file tile, name (flex), state,
+/// speed, ETA, actions.
+const CHECK_W: f32 = 34.0;
+const TILE: f32 = 40.0;
+const COL_STATE: f32 = 78.0;
+const COL_SPEED: f32 = 100.0;
+const COL_ETA: f32 = 60.0;
+const COL_ACT: f32 = 84.0;
+const COL_GAP: f32 = 18.0;
 
 // ---------------------------------------------------------------- typography
 
@@ -41,25 +73,69 @@ use std::time::Duration;
 const LATIN_FONTS: &[&str] = &[
     "/System/Library/Fonts/SFNS.ttf",
     "/System/Library/Fonts/HelveticaNeue.ttc",
-    "/System/Library/Fonts/Helvetica.ttc",
     "C:\\Windows\\Fonts\\segoeui.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ];
 
-/// Named font family used for runs that mix Han and digits (see `install_fonts`).
-const CJK_UI: &str = "ui-cjk";
+/// One face inside a font collection (`.ttc`).
+struct Face {
+    path: &'static str,
+    index: u32,
+}
 
-/// Faces that contain Han glyphs, most preferred first.
-const CJK_FONTS: &[&str] = &[
-    "/System/Library/Fonts/PingFang.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "/System/Library/Fonts/STHeiti Light.ttc",
-    "/System/Library/Fonts/Supplemental/Songti.ttc",
-    "C:\\Windows\\Fonts\\msyh.ttc",
-    "C:\\Windows\\Fonts\\segoeui.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+/// Faces that carry Han glyphs, most preferred first. PingFang SC is the
+/// macOS system face; its file moved into the font asset store on recent
+/// releases, so `find_pingfang` looks there too.
+const CJK_FONTS: &[Face] = &[
+    Face {
+        path: "/System/Library/Fonts/PingFang.ttc",
+        index: 3,
+    },
+    Face {
+        path: "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        index: 0,
+    },
+    Face {
+        path: "/System/Library/Fonts/STHeiti Light.ttc",
+        index: 1,
+    },
+    Face {
+        path: "C:\\Windows\\Fonts\\msyh.ttc",
+        index: 0,
+    },
+    Face {
+        path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        index: 0,
+    },
+    Face {
+        path: "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        index: 0,
+    },
 ];
+
+/// The medium-weight counterpart of the faces above, where one exists.
+const CJK_SEMIBOLD: &[Face] = &[
+    Face {
+        path: "/System/Library/Fonts/PingFang.ttc",
+        index: 11,
+    },
+    Face {
+        path: "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        index: 2,
+    },
+    Face {
+        path: "C:\\Windows\\Fonts\\msyhbd.ttc",
+        index: 0,
+    },
+    Face {
+        path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        index: 0,
+    },
+];
+
+/// Named family for titles and figures. A family that was never installed
+/// falls back to the proportional one, so this name is always safe to use.
+const SEMI_FAMILY: &str = "ui-semibold";
 
 // ------------------------------------------------------------------- palette
 
@@ -68,68 +144,119 @@ const CJK_FONTS: &[&str] = &[
 /// simply matching the appearance that was active at launch.
 #[derive(Clone)]
 struct Palette {
-    /// Grouped background behind the cards.
+    dark: bool,
+    /// Window background behind the table.
     bg: Color32,
-    /// Card / chrome surface.
+    /// Table card, bars and dialogs.
     surface: Color32,
-    /// Hairline between chrome and content.
+    /// Hover / pressed wash on top of `surface`.
+    hover: Color32,
     separator: Color32,
     /// Primary label colour.
     text: Color32,
     /// Secondary label colour (metrics, captions).
     secondary: Color32,
-    /// Tertiary - disabled, placeholder.
+    /// Tertiary - disabled, placeholder, empty cells.
     tertiary: Color32,
-    /// Filled control background (secondary buttons).
+    /// Filled control background (secondary buttons, segmented tracks).
     control: Color32,
     control_hover: Color32,
+    control_active: Color32,
     /// Progress track.
     track: Color32,
-    /// Text field fill. Sits on `surface`, so it must differ from it but stay
-    /// quiet - Apple uses a flat grey well, not a bordered box.
+    /// Text field fill and its resting border.
     field: Color32,
+    field_stroke: Color32,
+    /// The composer's field stands on the window background, not a card.
+    composer: Color32,
+    composer_stroke: Color32,
     accent: Color32,
+    accent_hover: Color32,
+    accent_down: Color32,
+    /// Vivid status dots.
     green: Color32,
     orange: Color32,
     red: Color32,
+    /// The same hues darkened for 12 px text on a light surface.
+    green_text: Color32,
+    orange_text: Color32,
+    /// Modal backdrop.
+    dim: Color32,
+}
+
+/// `c` at an alpha, still a straight (unmultiplied) RGBA that epaint accepts.
+fn alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
 impl Palette {
     fn light() -> Self {
         Self {
-            bg: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+            dark: false,
+            bg: Color32::from_rgb(0xF3, 0xF3, 0xF6),
             surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            separator: Color32::from_rgb(0xE3, 0xE3, 0xE8),
-            text: Color32::from_rgb(0x1C, 0x1C, 0x1E),
-            secondary: Color32::from_rgb(0x86, 0x86, 0x8B),
-            tertiary: Color32::from_rgb(0xB8, 0xB8, 0xBE),
-            control: Color32::from_rgb(0xE9, 0xE9, 0xEE),
-            control_hover: Color32::from_rgb(0xDE, 0xDE, 0xE4),
-            track: Color32::from_rgb(0xE6, 0xE6, 0xEB),
-            field: Color32::from_rgb(0xF2, 0xF2, 0xF7),
-            accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
-            green: Color32::from_rgb(0x34, 0xC7, 0x59),
+            hover: Color32::from_rgb(0xF1, 0xF2, 0xF6),
+            separator: Color32::from_rgb(0xE2, 0xE2, 0xE8),
+            text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+            secondary: Color32::from_rgb(0x64, 0x64, 0x6A),
+            tertiary: Color32::from_rgb(0x8E, 0x8E, 0x95),
+            control: Color32::from_rgb(0xE9, 0xE9, 0xEF),
+            control_hover: Color32::from_rgb(0xDF, 0xDF, 0xE7),
+            control_active: Color32::from_rgb(0xD3, 0xD3, 0xDC),
+            track: Color32::from_rgb(0xE9, 0xE9, 0xEE),
+            field: Color32::from_rgb(0xF4, 0xF4, 0xF8),
+            field_stroke: Color32::from_rgb(0xD9, 0xD9, 0xE0),
+            composer: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            composer_stroke: Color32::from_rgb(0xD3, 0xD3, 0xDB),
+            accent: Color32::from_rgb(0x00, 0x74, 0xF0),
+            accent_hover: Color32::from_rgb(0x1B, 0x82, 0xF5),
+            accent_down: Color32::from_rgb(0x00, 0x5F, 0xC8),
+            green: Color32::from_rgb(0x30, 0xB9, 0x55),
             orange: Color32::from_rgb(0xFF, 0x95, 0x00),
             red: Color32::from_rgb(0xFF, 0x3B, 0x30),
+            green_text: Color32::from_rgb(0x1D, 0x8A, 0x3E),
+            orange_text: Color32::from_rgb(0xB8, 0x5A, 0x00),
+            dim: Color32::from_black_alpha(36),
         }
     }
 
     fn dark() -> Self {
         Self {
-            bg: Color32::from_rgb(0x1C, 0x1C, 0x1E),
-            surface: Color32::from_rgb(0x2C, 0x2C, 0x2E),
-            separator: Color32::from_rgb(0x38, 0x38, 0x3A),
+            dark: true,
+            bg: Color32::from_rgb(0x12, 0x12, 0x14),
+            surface: Color32::from_rgb(0x1C, 0x1C, 0x1F),
+            hover: Color32::from_rgb(0x27, 0x27, 0x2B),
+            separator: Color32::from_rgb(0x30, 0x30, 0x36),
             text: Color32::from_rgb(0xF5, 0xF5, 0xF7),
-            secondary: Color32::from_rgb(0x98, 0x98, 0x9D),
-            tertiary: Color32::from_rgb(0x63, 0x63, 0x68),
-            control: Color32::from_rgb(0x3A, 0x3A, 0x3C),
-            control_hover: Color32::from_rgb(0x48, 0x48, 0x4A),
-            track: Color32::from_rgb(0x3A, 0x3A, 0x3C),
-            field: Color32::from_rgb(0x1E, 0x1E, 0x20),
+            secondary: Color32::from_rgb(0xA3, 0xA3, 0xAA),
+            tertiary: Color32::from_rgb(0x74, 0x74, 0x7B),
+            control: Color32::from_rgb(0x2A, 0x2A, 0x2F),
+            control_hover: Color32::from_rgb(0x34, 0x34, 0x3A),
+            control_active: Color32::from_rgb(0x40, 0x40, 0x47),
+            track: Color32::from_rgb(0x33, 0x33, 0x39),
+            field: Color32::from_rgb(0x16, 0x16, 0x18),
+            field_stroke: Color32::from_rgb(0x3A, 0x3A, 0x41),
+            composer: Color32::from_rgb(0x1C, 0x1C, 0x1F),
+            composer_stroke: Color32::from_rgb(0x3C, 0x3C, 0x44),
             accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
+            accent_hover: Color32::from_rgb(0x2B, 0x96, 0xFF),
+            accent_down: Color32::from_rgb(0x00, 0x70, 0xE0),
             green: Color32::from_rgb(0x30, 0xD1, 0x58),
             orange: Color32::from_rgb(0xFF, 0x9F, 0x0A),
             red: Color32::from_rgb(0xFF, 0x45, 0x3A),
+            green_text: Color32::from_rgb(0x3D, 0xD4, 0x63),
+            orange_text: Color32::from_rgb(0xFF, 0xA5, 0x1A),
+            dim: Color32::from_black_alpha(150),
+        }
+    }
+
+    fn status_text(&self, status: &TaskStatus) -> Color32 {
+        match status {
+            TaskStatus::Active => self.accent,
+            TaskStatus::Complete => self.green_text,
+            TaskStatus::Error => self.red,
+            TaskStatus::Paused => self.orange_text,
+            TaskStatus::Pending | TaskStatus::Canceled => self.secondary,
         }
     }
 }
@@ -145,7 +272,9 @@ fn system_is_dark() -> bool {
             .args(["read", "-g", "AppleInterfaceStyle"])
             .output()
         {
-            return String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark");
+            return String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .eq_ignore_ascii_case("dark");
         }
     }
     false
@@ -155,83 +284,172 @@ fn system_is_dark() -> bool {
 
 fn install_fonts(ctx: &egui::Context) -> bool {
     let mut fonts = egui::FontDefinitions::default();
+    let pingfang = find_pingfang();
 
-    let mut order: Vec<String> = Vec::new();
-    for (name, candidates) in [("latin", LATIN_FONTS), ("cjk", CJK_FONTS)] {
-        for p in candidates {
-            if let Ok(bytes) = std::fs::read(p) {
-                if bytes.len() < 1024 {
-                    continue;
-                }
-                fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-                order.push(name.to_owned());
-                tracing::info!(font = %p, family = name, "font installed");
-                break;
+    // The regular and semibold faces share one buffer: a `.ttc` is tens of
+    // megabytes and both faces live in the same file.
+    let resolve = |face: &Face| -> Option<(String, Arc<Vec<u8>>)> {
+        let path: std::borrow::Cow<Path> = if face.path.contains("PingFang") {
+            match &pingfang {
+                Some(p) => std::borrow::Cow::Borrowed(p.as_path()),
+                None => std::borrow::Cow::Borrowed(Path::new(face.path)),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(Path::new(face.path))
+        };
+        let bytes = std::fs::read(path.as_ref()).ok()?;
+        if bytes.len() < 1024 {
+            return None;
+        }
+        Some((path.to_string_lossy().into_owned(), Arc::new(bytes)))
+    };
+    let face = |faces: &[Face]| -> Option<(String, u32, Arc<Vec<u8>>)> {
+        faces
+            .iter()
+            .find_map(|f| resolve(f).map(|(p, b)| (p, f.index, b)))
+    };
+    let mut insert = |name: &str, path: &str, index: u32, bytes: Arc<Vec<u8>>| {
+        let d = egui::FontData {
+            // `FontData` owns a plain `Vec`, so the two faces of one `.ttc`
+            // each hold their own copy; there is no way to share the buffer.
+            font: std::borrow::Cow::Owned(bytes.as_ref().clone()),
+            index,
+            tweak: Default::default(),
+        };
+        fonts.font_data.insert(name.to_owned(), Arc::new(d));
+        tracing::info!(font = %path, index, family = name, "font installed");
+    };
+
+    if let Some(path) = LATIN_FONTS.iter().find(|p| Path::new(p).is_file()) {
+        if let Ok(bytes) = std::fs::read(path) {
+            if bytes.len() >= 1024 {
+                insert("latin", path, 0, Arc::new(bytes));
             }
         }
     }
-    if !order.contains(&"cjk".to_string()) {
+    let has_cjk = if let Some((path, index, bytes)) = face(CJK_FONTS) {
+        insert("cjk", &path, index, bytes);
+        true
+    } else {
         tracing::warn!(
             "no CJK font found; UI falls back to English labels. \
              Install a font with Han glyphs (PingFang / Microsoft YaHei / Noto Sans CJK)."
         );
-    }
+        false
+    };
+    let has_semi = if let Some((path, index, bytes)) = face(CJK_SEMIBOLD) {
+        insert("cjk-semibold", &path, index, bytes);
+        true
+    } else {
+        false
+    };
 
-    // Insert in front so our faces win, keeping egui's built-ins as last resort.
-    for i in (0..order.len()).rev() {
-        let name = order[i].clone();
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            let list = fonts.families.entry(family).or_default();
-            list.insert(0, name.clone());
+    // Latin first: SF sets every ASCII run and the CJK face supplies only the
+    // glyphs it lacks, so numbers and file names keep the system face.
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        let list = fonts.families.entry(family.clone()).or_default();
+        let mut front: Vec<String> = Vec::new();
+        if fonts.font_data.contains_key("latin") && family == FontFamily::Proportional {
+            front.push("latin".to_owned());
         }
-    }
-    let has_cjk = order.iter().any(|n| n == "cjk");
-    // One face for EVERY run: PingFang / Noto CJK carry Latin glyphs too. With
-    // the Latin face first, "默认连接数 16" is typeset in two faces and the
-    // digits sit a pixel off the Han baseline - which is exactly the "中文和
-    // 数字错位" the screenshots showed. Putting the CJK face first fixes all
-    // mixed-script rows at once, including modal labels and button text.
-    if has_cjk {
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            let list = fonts.families.entry(family).or_default();
-            if let Some(pos) = list.iter().position(|n| n == "cjk") {
-                let name = list.remove(pos);
-                list.insert(0, name);
-            }
+        if has_cjk {
+            front.push("cjk".to_owned());
         }
+        let rest: Vec<String> = list
+            .iter()
+            .filter(|n| !front.contains(n))
+            .cloned()
+            .collect();
+        *list = front.into_iter().chain(rest).collect();
     }
-    // A family that starts with the Han face, for runs that mix Chinese and
-    // digits. In `Proportional` the Latin face comes first, so "进行中 1" is set
-    // in two different fonts: the digit lands about a pixel below the Han
-    // baseline, and the space between them takes the Latin face's narrow
-    // advance, so the number ends up glued to the text. One face for the whole
-    // run gives one baseline and consistent spacing.
-    if has_cjk {
-        let mut fam = vec!["cjk".to_string()];
-        for name in fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default() {
-            if name != "cjk" {
+    if has_semi {
+        let prop = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        let mut fam = vec!["cjk-semibold".to_owned()];
+        for name in prop {
+            if !fam.contains(&name) {
                 fam.push(name);
             }
         }
-        fonts.families.insert(FontFamily::Name(CJK_UI.into()), fam);
+        fonts
+            .families
+            .insert(FontFamily::Name(SEMI_FAMILY.into()), fam);
     }
     ctx.set_fonts(fonts);
     has_cjk
 }
 
-fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
-    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+/// PingFang lives in the font asset store on current macOS releases; its
+/// directory name is stable, the hash-named folder above it is not.
+fn find_pingfang() -> Option<PathBuf> {
+    let dir = std::fs::read_dir("/System/Library/AssetsV2/com_apple_MobileAsset_Font8").ok()?;
+    for entry in dir.flatten() {
+        let p = entry.path().join("AssetData").join("PingFang.ttc");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Size of every named text style. One place, so labels, buttons and tables
+/// cannot drift apart.
+fn font(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+/// Titles, figures and file names: the medium-weight face when one exists.
+fn font_semi(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(SEMI_FAMILY.into()))
+}
+
+fn apply_style(ctx: &egui::Context, p: &Palette) {
+    let mut v = if p.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     v.panel_fill = p.bg;
     v.window_fill = p.surface;
-    v.extreme_bg_color = p.track; // progress track + text edit background
+    v.window_stroke = Stroke::new(1.0_f32, p.separator);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.window_shadow = shadow(if p.dark { 150 } else { 45 }, 44);
+    v.popup_shadow = shadow(if p.dark { 130 } else { 34 }, 22);
+    v.menu_corner_radius = CornerRadius::same(10);
+    // DragValue frames and tooltips take this fill.
+    v.extreme_bg_color = p.field;
     v.faint_bg_color = p.control;
+    v.code_bg_color = p.control;
     v.override_text_color = Some(p.text);
     v.hyperlink_color = p.accent;
-    v.selection.bg_fill = p.accent.gamma_multiply(0.28);
+    v.error_fg_color = p.red;
+    v.warn_fg_color = p.orange_text;
+    v.selection.bg_fill = alpha(p.accent, 64);
     v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    v.text_cursor.stroke = Stroke::new(2.0_f32, p.accent);
 
-    // One corner radius everywhere: 8 for controls, 12 for cards (set per-card).
+    // Every state, fully: egui picks bg_fill for check/radio boxes and
+    // weak_bg_fill for buttons, and leaves either one default at its peril.
     let r = CornerRadius::same(8);
+    let text_stroke = Stroke::new(1.0_f32, p.text);
+    v.widgets.noninteractive.bg_fill = p.surface;
+    v.widgets.noninteractive.weak_bg_fill = p.control;
+    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+    v.widgets.noninteractive.fg_stroke = text_stroke;
+    for (w, fill, line) in [
+        (&mut v.widgets.inactive, p.control, p.separator),
+        (&mut v.widgets.hovered, p.control_hover, p.tertiary),
+        (&mut v.widgets.active, p.control_active, p.tertiary),
+        (&mut v.widgets.open, p.control_hover, p.tertiary),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::new(1.0_f32, line);
+        w.fg_stroke = text_stroke;
+    }
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -241,31 +459,44 @@ fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool) {
     ] {
         w.corner_radius = r;
     }
-    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
-    v.widgets.inactive.weak_bg_fill = p.control;
-    v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.hovered.weak_bg_fill = p.control_hover;
-    v.widgets.hovered.bg_stroke = Stroke::NONE;
-    v.widgets.active.weak_bg_fill = p.control_hover;
-    v.widgets.active.bg_stroke = Stroke::NONE;
-    v.widgets.open.weak_bg_fill = p.control;
     ctx.set_visuals(v);
 
     ctx.style_mut(|s| {
         s.text_styles = [
-            (TextStyle::Heading, FontId::new(19.0, FontFamily::Proportional)),
-            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
-            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
-            (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
+            (egui::TextStyle::Heading, font(18.0)),
+            (egui::TextStyle::Body, font(13.0)),
+            (egui::TextStyle::Button, font(13.0)),
+            (egui::TextStyle::Small, font(12.0)),
+            (
+                egui::TextStyle::Monospace,
+                FontId::new(12.0, FontFamily::Monospace),
+            ),
         ]
         .into();
-        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         s.spacing.button_padding = Vec2::new(14.0, 6.0);
-        s.spacing.interact_size.y = 28.0;
+        s.spacing.interact_size.y = 30.0;
         s.spacing.scroll.bar_width = 6.0;
         s.spacing.scroll.floating = true;
+        // Popups (tooltips, menus) use this margin; modals bring their own frame.
+        s.spacing.menu_margin = Margin::symmetric(8, 6);
+        s.spacing.menu_spacing = 2.0;
+        s.spacing.tooltip_width = 360.0;
+        // Tooltips wait for the pointer to settle: a row's id and path are
+        // reference material, not something to flash on every pass.
+        s.interaction.show_tooltips_only_when_still = true;
+        s.interaction.tooltip_delay = 0.35;
+        s.animation_time = 0.08;
     });
+}
+
+fn shadow(alpha_: u8, blur: u8) -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 10],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(alpha_),
+    }
 }
 
 /// Window/taskbar icon. Stored as raw RGBA rather than PNG so the GUI feature
@@ -284,10 +515,11 @@ pub fn run(work_dir: PathBuf) -> anyhow::Result<()> {
     let app = App::new(work_dir.clone())?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("hauler")
+            .with_title("Hauler")
             .with_icon(window_icon())
-            .with_inner_size([900.0, 620.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_inner_size([WIN_W, WIN_H])
+            .with_min_inner_size([WIN_MIN_W, WIN_MIN_H]),
+        centered: true,
         ..Default::default()
     };
     eframe::run_native(
@@ -300,7 +532,11 @@ pub fn run(work_dir: PathBuf) -> anyhow::Result<()> {
 
 /// Pick a label without borrowing `self` inside a closure that also mutates it.
 fn l(cjk: bool, cn: &'static str, en: &'static str) -> &'static str {
-    if cjk { cn } else { en }
+    if cjk {
+        cn
+    } else {
+        en
+    }
 }
 
 /// Which records a pending removal would touch.
@@ -326,11 +562,55 @@ enum StatusFilter {
     Failed,
 }
 
+impl StatusFilter {
+    fn matches(&self, t: &TaskResult) -> bool {
+        match self {
+            StatusFilter::All => true,
+            StatusFilter::Active => matches!(
+                t.status,
+                TaskStatus::Active | TaskStatus::Pending | TaskStatus::Paused
+            ),
+            StatusFilter::Finished => t.status == TaskStatus::Complete,
+            StatusFilter::Failed => {
+                t.status == TaskStatus::Error || t.status == TaskStatus::Canceled
+            }
+        }
+    }
+
+    /// Name used in the empty-filter message ("没有进行中的任务").
+    fn noun(&self, cjk: bool) -> &'static str {
+        match self {
+            StatusFilter::All => l(cjk, "任何", "any"),
+            StatusFilter::Active => l(cjk, "进行中的", "active"),
+            StatusFilter::Finished => l(cjk, "已完成的", "finished"),
+            StatusFilter::Failed => l(cjk, "失败的", "failed"),
+        }
+    }
+}
+
+/// Tabs in the settings sheet. Only sections with real, low-cost value are
+/// included: BT/antivirus/power were deliberately omitted.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SortMode {
-    Status,
-    Name,
-    Size,
+enum SettingsSection {
+    General,
+    Download,
+    Speed,
+}
+
+/// Draft behind the "Add download" modal. Preloaded from settings so the
+/// simple path (just a URL) and the advanced path share one default policy.
+#[derive(Clone)]
+struct AddDraft {
+    url: String,
+    output: String,
+    connections: usize,
+    speed: String,
+    token: String,
+    existing: ExistingFile,
+    error: Option<String>,
+    /// Whether the advanced rows are unfolded. They start folded: every value
+    /// is preloaded from the settings, so the common path is URL + OK.
+    advanced: bool,
 }
 
 struct DownloadGui {
@@ -341,19 +621,21 @@ struct DownloadGui {
     /// Unsaved copy edited in the settings sheet; `None` means the sheet is shut.
     settings_draft: Option<Settings>,
     settings_error: Option<String>,
+    settings_section: SettingsSection,
     p: Palette,
+    /// App icon, drawn as the brand mark in the sidebar.
+    icon_tex: egui::TextureHandle,
     tasks: Vec<TaskResult>,
-    selected: Option<String>,
-    hover_row: Option<String>,
+    /// Multi-selection. Every bulk action (pause / resume / cancel / delete)
+    /// operates on this set.
+    selected: std::collections::HashSet<String>,
+    /// Last clicked row index, for Shift-range selection.
+    anchor: Option<usize>,
     url_input: String,
-    search_input: String,
     status_filter: StatusFilter,
-    sort_mode: SortMode,
-    output_input: String,
-    token_input: String,
-    speed_input: String,
-    connections: usize,
-    show_advanced: bool,
+    /// Add-download modal. `None` = closed.
+    add_draft: Option<AddDraft>,
+    speed_profile: SpeedProfile,
     cjk: bool,
     status: Arc<Mutex<String>>,
     busy: Arc<Mutex<bool>>,
@@ -369,7 +651,9 @@ struct DownloadGui {
     pending_remove: Option<RemoveDialog>,
     /// Checkbox list inside the "Clear records" sheet. `None` = sheet closed.
     batch_picker: Option<Vec<(String, bool, String)>>,
-    /// Debug-build only: `HAULER_SNAPSHOT=/path.png` draws a few frames, dumps
+    /// Whether the "Select" menu beside the filter is unfolded.
+    select_menu_open: bool,
+    /// Debug-build only: `HAULER_SNAPSHOT=/path.raw` draws a few frames, dumps
     /// the framebuffer and exits. Reading the framebuffer through the renderer
     /// rather than the window server means documentation screenshots do not
     /// depend on the display being awake or unlocked.
@@ -379,35 +663,53 @@ struct DownloadGui {
 
 impl DownloadGui {
     fn new(app: App, cc: &eframe::CreationContext<'_>, work_dir: PathBuf) -> Self {
-        let cjk = install_fonts(&cc.egui_ctx);
+        let font_cjk = install_fonts(&cc.egui_ctx);
         let settings = crate::settings::load(&work_dir);
+        let cjk = match settings.language {
+            Language::System => font_cjk,
+            Language::Chinese => true,
+            Language::English => false,
+        };
         let dark = match settings.theme {
             Theme::System => system_is_dark(),
             Theme::Light => false,
             Theme::Dark => true,
         };
-        let p = if dark { Palette::dark() } else { Palette::light() };
-        apply_style(&cc.egui_ctx, &p, dark);
-        let gui = Self {
+        let p = if dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        apply_style(&cc.egui_ctx, &p);
+        // Apply the persisted speed profile immediately, so a GUI restart keeps
+        // the turtle/turbo choice for downloads already in flight.
+        let cap = match parse_speed(settings.profile_speed()) {
+            Ok(n) => n as i64,
+            Err(_) => -1,
+        };
+        app.set_speed(cap);
+        #[allow(unused_mut)] // debug-only snapshot hooks mutate this
+        let mut gui = Self {
             app: Arc::new(app),
             rt: tokio::runtime::Handle::current(),
             work_dir,
             settings: settings.clone(),
             settings_draft: None,
             settings_error: None,
+            settings_section: SettingsSection::General,
+            icon_tex: {
+                let image = egui::ColorImage::from_rgba_unmultiplied([128, 128], ICON_RGBA);
+                cc.egui_ctx
+                    .load_texture("app-icon", image, egui::TextureOptions::LINEAR)
+            },
             p,
             tasks: Vec::new(),
-            selected: None,
-            hover_row: None,
+            selected: std::collections::HashSet::new(),
+            anchor: None,
             url_input: String::new(),
-            search_input: String::new(),
             status_filter: StatusFilter::All,
-            sort_mode: SortMode::Status,
-            output_input: String::new(),
-            token_input: String::new(),
-            speed_input: settings.max_speed.clone(),
-            connections: settings.connections,
-            show_advanced: false,
+            add_draft: None,
+            speed_profile: settings.speed_profile,
             cjk,
             status: Arc::new(Mutex::new(String::new())),
             busy: Arc::new(Mutex::new(false)),
@@ -415,16 +717,32 @@ impl DownloadGui {
             speed_memo: std::collections::HashMap::new(),
             pending_remove: None,
             batch_picker: None,
+            select_menu_open: false,
             #[cfg(debug_assertions)]
-            snapshot: std::env::var("HAULER_SNAPSHOT").ok().map(|p| (PathBuf::from(p), 0)),
+            snapshot: std::env::var("HAULER_SNAPSHOT")
+                .ok()
+                .map(|p| (PathBuf::from(p), 0)),
         };
-        // Debug only: lets the disclosure sections be screenshotted without
-        // synthesising a click on the user's desktop.
+        // Debug-only: pre-open a sheet for documentation screenshots without
+        // synthesising clicks on the user's desktop.
         #[cfg(debug_assertions)]
-        let mut gui = gui;
-        #[cfg(debug_assertions)]
-        if std::env::var("HAULER_SNAPSHOT_ADV").is_ok() {
-            gui.show_advanced = true;
+        {
+            if std::env::var("HAULER_SNAPSHOT_ADD").is_ok() {
+                let mut draft = gui.new_add_draft(true);
+                draft.advanced = true;
+                draft.url = "https://example.com/datasets/imagenet-1k.tar".to_string();
+                gui.add_draft = Some(draft);
+            }
+            if std::env::var("HAULER_SNAPSHOT_SETTINGS").is_ok() {
+                gui.settings_draft = Some(gui.settings.clone());
+            }
+            if std::env::var("HAULER_SNAPSHOT_CLEAR").is_ok() {
+                gui.open_batch_picker();
+            }
+            if std::env::var("HAULER_SNAPSHOT_ACTIVE").is_ok() {
+                gui.settings_draft = Some(gui.settings.clone());
+                gui.settings_section = SettingsSection::Download;
+            }
         }
         gui
     }
@@ -434,14 +752,18 @@ impl DownloadGui {
         if let Ok(tasks) = self.rt.block_on(self.app.list()) {
             self.tasks = tasks;
             // In-progress work floats to the top; finished work settles below.
-            self.tasks.sort_by(|a, b| status_rank(&a.status).cmp(&status_rank(&b.status)));
+            self.tasks.sort_by_key(|t| status_rank(&t.status));
 
             let now = std::time::Instant::now();
             for t in &self.tasks {
                 if let Some(bps) = t.speed_bps.filter(|&b| b > 0) {
                     self.speed_memo.insert(
                         t.task_id.clone(),
-                        StickySpeed { bps, eta: t.eta_secs, at: now },
+                        StickySpeed {
+                            bps,
+                            eta: t.eta_secs,
+                            at: now,
+                        },
                     );
                 }
             }
@@ -457,38 +779,16 @@ impl DownloadGui {
         }
     }
 
-    /// Tasks actually drawn: search + status filter + the chosen sort.
+    /// Tasks actually drawn: the status filter only, active work first.
     /// Filtering happens on a clone so `refresh` stays the only writer.
     fn visible_tasks(&self) -> Vec<TaskResult> {
-        let q = self.search_input.trim().to_ascii_lowercase();
         let mut v: Vec<TaskResult> = self
             .tasks
             .iter()
-            .filter(|t| {
-                if !q.is_empty() && !file_name(&t.path).to_ascii_lowercase().contains(&q) {
-                    return false;
-                }
-                match self.status_filter {
-                    StatusFilter::All => true,
-                    StatusFilter::Active => matches!(
-                        t.status,
-                        TaskStatus::Active | TaskStatus::Pending | TaskStatus::Paused
-                    ),
-                    StatusFilter::Finished => t.status == TaskStatus::Complete,
-                    StatusFilter::Failed => {
-                        t.status == TaskStatus::Error || t.status == TaskStatus::Canceled
-                    }
-                }
-            })
+            .filter(|t| self.status_filter.matches(t))
             .cloned()
             .collect();
-        match self.sort_mode {
-            SortMode::Status => {
-                v.sort_by(|a, b| status_rank(&a.status).cmp(&status_rank(&b.status)))
-            }
-            SortMode::Name => v.sort_by(|a, b| file_name(&a.path).cmp(file_name(&b.path))),
-            SortMode::Size => v.sort_by(|a, b| b.downloaded.cmp(&a.downloaded)),
-        }
+        v.sort_by_key(|t| status_rank(&t.status));
         v
     }
 
@@ -525,13 +825,267 @@ impl DownloadGui {
         self.busy.lock().map(|b| *b).unwrap_or(false)
     }
 
-    /// Submit every URL in the box (one per line). The common one-link case is
-    /// identical to before; multiple links share the connection/cap/token but
-    /// each gets its own derived output name.
-    fn add_downloads(&mut self) {
+    /// Fill the "Clear records" sheet: every finished task starts ticked.
+    fn open_batch_picker(&mut self) {
         let cjk = self.cjk;
-        let urls: Vec<String> = self
-            .url_input
+        self.batch_picker = Some(
+            self.tasks
+                .iter()
+                .filter(|t| t.status.is_terminal())
+                .map(|t| {
+                    let label =
+                        format!("{}  ·  {}", file_name(&t.path), status_text(&t.status, cjk));
+                    (t.task_id.clone(), true, label)
+                })
+                .collect(),
+        );
+    }
+
+    // ------------------------------------------------------------ add dialog
+
+    /// FDM-style Add modal. All advanced parameters are preloaded from the
+    /// shared settings and start folded; the quick bar never shows this at all.
+    fn draw_add_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.add_draft.clone() else {
+            return;
+        };
+        let p = self.p.clone();
+        let cjk = self.cjk;
+        let mut submit = false;
+        let mut cancel = false;
+        let mut browse = false;
+        const W: f32 = 520.0;
+
+        let closed = modal_frame(
+            ctx,
+            &p,
+            "hauler-add",
+            l(cjk, "添加下载", "Add download"),
+            W,
+            |ui| {
+                ui.add_space(6.0);
+                caption(ui, &p, l(cjk, "链接", "LINK"));
+                let fw = W - 12.0 - 96.0;
+                hrow(ui, 36.0, Layout::left_to_right(Align::Center), |ui| {
+                    field(
+                        ui,
+                        &p,
+                        &mut draft.url,
+                        fw,
+                        "https://   或   magnet:",
+                        Some(egui::Id::new("add-url")),
+                        Some(Icon::Link),
+                    );
+                    ui.add_space(12.0);
+                    if button_sized(
+                        ui,
+                        &p,
+                        None,
+                        l(cjk, "浏览…", "Browse…"),
+                        Btn::Secondary,
+                        true,
+                        Some(96.0),
+                    )
+                    .clicked()
+                    {
+                        browse = true;
+                    }
+                });
+                if let Some(e) = &draft.error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(e.as_str()).size(12.5).color(p.red));
+                }
+
+                ui.add_space(16.0);
+                if disclosure(
+                    ui,
+                    &p,
+                    l(cjk, "高级选项", "Advanced options"),
+                    draft.advanced,
+                ) {
+                    draft.advanced = !draft.advanced;
+                }
+                if draft.advanced {
+                    ui.add_space(12.0);
+                    let iw = W - 2.0 * 12.0;
+                    form_row(ui, &p, 88.0, l(cjk, "保存为", "Save as"), |ui| {
+                        field(
+                            ui,
+                            &p,
+                            &mut draft.output,
+                            iw - 88.0 - 8.0,
+                            l(cjk, "留空则按链接自动命名", "auto from URL"),
+                            None,
+                            None,
+                        );
+                    });
+                    ui.add_space(8.0);
+                    form_row(ui, &p, 88.0, l(cjk, "连接数", "Connections"), |ui| {
+                        ui.add_sized(
+                            vec2(96.0, 32.0),
+                            egui::DragValue::new(&mut draft.connections)
+                                .range(1..=64)
+                                .speed(0.25),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(l(cjk, "1 – 64，越大越快", "1 – 64"))
+                                .size(12.0)
+                                .color(p.tertiary),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    form_row(ui, &p, 88.0, l(cjk, "限速", "Speed cap"), |ui| {
+                        field(ui, &p, &mut draft.speed, 120.0, "0", None, None);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(l(
+                                cjk,
+                                "如 5M、500K；0 或留空不限速",
+                                "e.g. 5M, 500K; 0 or empty = unlimited",
+                            ))
+                            .size(12.0)
+                            .color(p.tertiary),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    form_row(ui, &p, 88.0, "Token", |ui| {
+                        field(
+                            ui,
+                            &p,
+                            &mut draft.token,
+                            iw - 88.0 - 8.0,
+                            l(
+                                cjk,
+                                "可选，私有仓库或受限数据集用",
+                                "optional: private repos, gated datasets",
+                            ),
+                            None,
+                            Some(Icon::Key),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    form_row(ui, &p, 88.0, l(cjk, "同名文件", "If exists"), |ui| {
+                        let labels = [
+                            l(cjk, "自动重命名", "Auto-rename"),
+                            l(cjk, "覆盖", "Overwrite"),
+                        ];
+                        let on = if draft.existing == ExistingFile::Overwrite {
+                            1
+                        } else {
+                            0
+                        };
+                        if let Some(i) = segmented(ui, &p, "add-existing", &labels, on) {
+                            draft.existing = if i == 1 {
+                                ExistingFile::Overwrite
+                            } else {
+                                ExistingFile::Rename
+                            };
+                        }
+                    });
+                }
+
+                ui.add_space(22.0);
+                hrow(ui, BTN_H, Layout::left_to_right(Align::Center), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ready = !draft.url.trim().is_empty();
+                        if button_sized(
+                            ui,
+                            &p,
+                            Some(Icon::Download),
+                            l(cjk, "添加", "Add"),
+                            Btn::Primary,
+                            ready,
+                            Some(104.0),
+                        )
+                        .clicked()
+                        {
+                            submit = true;
+                        }
+                        ui.add_space(8.0);
+                        if button_sized(
+                            ui,
+                            &p,
+                            None,
+                            l(cjk, "取消", "Cancel"),
+                            Btn::Secondary,
+                            true,
+                            Some(84.0),
+                        )
+                        .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            },
+        );
+        if closed {
+            cancel = true;
+        }
+
+        // Native file picker for a .torrent file (runs on the UI thread; it is
+        // a single dialog, not network I/O).
+        if browse {
+            if let Some(path) = native_file_pick() {
+                draft.url = path;
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.add_draft = None;
+            return;
+        }
+        if submit {
+            // Validate before closing so the user can correct a typo.
+            if draft.url.trim().is_empty() {
+                draft.error = Some(
+                    l(
+                        cjk,
+                        "请先输入链接或选择文件",
+                        "Enter a link or choose a file",
+                    )
+                    .to_string(),
+                );
+                self.add_draft = Some(draft);
+                return;
+            }
+            self.add_draft = None;
+            self.add_downloads(draft);
+        } else {
+            self.add_draft = Some(draft);
+        }
+    }
+
+    /// Build a fresh add draft preloaded from the shared settings. Both the
+    /// quick bar and the advanced modal start here, so "advanced" changes are
+    /// just overrides on the global defaults.
+    fn new_add_draft(&self, advanced: bool) -> AddDraft {
+        AddDraft {
+            url: if advanced {
+                String::new()
+            } else {
+                self.url_input.clone()
+            },
+            output: String::new(),
+            connections: self.settings.connections,
+            speed: self.settings.profile_speed().to_string(),
+            token: String::new(),
+            existing: self.settings.existing_file,
+            error: None,
+            advanced: false,
+        }
+    }
+
+    /// Submit every URL in a draft (one per line). Both the quick bar and the
+    /// advanced modal funnel through here; they differ only in which defaults
+    /// were preloaded into the draft.
+    fn add_downloads(&mut self, draft: AddDraft) {
+        let cjk = self.cjk;
+        let urls: Vec<String> = draft
+            .url
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -541,19 +1095,19 @@ impl DownloadGui {
             self.set_status(l(cjk, "请先粘贴链接", "Paste a link first"));
             return;
         }
-        let out_override = self.output_input.trim().to_string();
+        let out_override = draft.output.trim().to_string();
         if urls.len() > 1 && !out_override.is_empty() {
             self.set_status(l(
                 cjk,
-                "多个链接不能共用一个输出路径，请清空「输出路径」",
+                "多个链接不能共用一个输出路径，请清空「保存为」",
                 "Multiple links cannot share one output path; clear the Save as field",
             ));
             return;
         }
-        let cap = if self.speed_input.trim().is_empty() {
+        let cap = if draft.speed.trim().is_empty() {
             None
         } else {
-            match parse_speed(self.speed_input.trim()) {
+            match parse_speed(draft.speed.trim()) {
                 Ok(0) => None,
                 Ok(n) => Some(n),
                 Err(e) => {
@@ -562,15 +1116,48 @@ impl DownloadGui {
                 }
             }
         };
-        let headers = if self.token_input.trim().is_empty() {
+        let headers = if draft.token.trim().is_empty() {
             Vec::new()
         } else {
             vec![(
                 "Authorization".to_string(),
-                format!("Bearer {}", self.token_input.trim()),
+                format!("Bearer {}", draft.token.trim()),
             )]
         };
-        let conn = self.connections;
+        let conn = draft.connections;
+        let rename = draft.existing == ExistingFile::Rename;
+        // Resolve the "file exists" policy NOW, on the UI thread, against the
+        // effective download dir. This is pure local I/O (stat), safe to do here.
+        let base = crate::settings::effective_download_dir(&self.work_dir);
+        let mut names: Vec<String> = Vec::new();
+        for url in &urls {
+            let derived = if out_override.is_empty() {
+                derive_submission_output(url)
+            } else {
+                out_override.clone()
+            };
+            names.push(if rename {
+                crate::naming::unique_output(&base, &derived)
+            } else {
+                derived
+            });
+        }
+        for name in &names {
+            if name.is_empty() {
+                self.set_status(l(
+                    cjk,
+                    "无法从链接推导文件名，请在「添加」里指定保存路径",
+                    "Cannot derive a file name; use Add to set Save as",
+                ));
+                return;
+            }
+        }
+        // A quick-bar submission that got this far has been accepted: empty the
+        // bar so a second Enter cannot resubmit the same link by accident.
+        if self.url_input == draft.url {
+            self.url_input.clear();
+        }
+
         let app = self.app.clone();
         let status = self.status.clone();
         let busy = self.busy.clone();
@@ -588,18 +1175,18 @@ impl DownloadGui {
         self.rt.spawn(async move {
             let mut ok = 0usize;
             let mut errors: Vec<String> = Vec::new();
-            for url in urls {
-                let out = if out_override.is_empty() {
-                    derive_submission_output(&url)
-                } else {
-                    out_override.clone()
-                };
-                if out.is_empty() {
-                    errors.push(format!("{}: no output name", url));
-                    continue;
-                }
+            for (url, out) in urls.into_iter().zip(names.into_iter()) {
                 match app
-                    .submit(&url, &out, Some(conn), None, false, headers.clone(), cap, false)
+                    .submit(
+                        &url,
+                        &out,
+                        Some(conn),
+                        None,
+                        false,
+                        headers.clone(),
+                        cap,
+                        false,
+                    )
                     .await
                 {
                     Ok(r) => {
@@ -617,7 +1204,12 @@ impl DownloadGui {
                 *b = false;
             }
             let msg = if errors.is_empty() {
-                format!("{} {} {}", l(cjk, "已添加", "Added"), ok, l(cjk, "个任务", "task(s)"))
+                format!(
+                    "{} {} {}",
+                    l(cjk, "已添加", "Added"),
+                    ok,
+                    l(cjk, "个任务", "task(s)")
+                )
             } else {
                 format!(
                     "{} {} {}，{} {}：{}",
@@ -633,10 +1225,22 @@ impl DownloadGui {
                 *s = msg;
             }
         });
+    }
 
-        self.url_input.clear();
-        self.output_input.clear();
-        self.token_input.clear();
+    // --------------------------------------------------------- remove dialog
+
+    /// Entry point for every delete action. Honours the configured policy:
+    /// `RecordsOnly` removes immediately (still never touching files); `Ask`
+    /// and `AskFiles` go through the two-step confirmation.
+    fn request_remove(&mut self, target: RemoveTarget) {
+        if self.settings.remove_action == RemoveAction::RecordsOnly {
+            match target {
+                RemoveTarget::One(id) => self.remove_task(id, false),
+                RemoveTarget::Many(ids) => self.remove_many(ids, false),
+            }
+        } else {
+            self.pending_remove = Some(RemoveDialog::Choose { target });
+        }
     }
 
     /// Delete task records. `delete_file` is never implied by clicking a remove
@@ -649,7 +1253,7 @@ impl DownloadGui {
             Ok(v) => {
                 let n = v["removed"].as_u64().unwrap_or(0);
                 let d = v["deleted_files"].as_u64().unwrap_or(0);
-                self.selected = None;
+                self.selected.clear();
                 let msg = if self.cjk {
                     format!("已删除 {} 条记录，删除 {} 个文件", n, d)
                 } else {
@@ -680,7 +1284,7 @@ impl DownloadGui {
             Err(e) => self.set_status(e.to_string()),
         }
         self.batch_picker = None;
-        self.selected = None;
+        self.selected.clear();
         self.refresh();
     }
 
@@ -690,11 +1294,19 @@ impl DownloadGui {
     fn removable_files(&self, target: &RemoveTarget) -> Vec<String> {
         let tasks: Vec<&TaskResult> = match target {
             RemoveTarget::One(id) => self.tasks.iter().filter(|t| &t.task_id == id).collect(),
-            RemoveTarget::Many(ids) => self.tasks.iter().filter(|t| ids.contains(&t.task_id)).collect(),
+            RemoveTarget::Many(ids) => self
+                .tasks
+                .iter()
+                .filter(|t| ids.contains(&t.task_id))
+                .collect(),
         };
         tasks
             .iter()
-            .filter(|t| std::fs::metadata(&t.path).map(|m| m.is_file()).unwrap_or(false))
+            .filter(|t| {
+                std::fs::metadata(&t.path)
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+            })
             .map(|t| t.path.clone())
             .collect()
     }
@@ -702,13 +1314,18 @@ impl DownloadGui {
     /// The confirmation step. Nothing is deleted until the user makes an
     /// explicit choice, and "records only" is the safe default button.
     fn draw_remove_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.pending_remove.clone() else { return };
+        let Some(dialog) = self.pending_remove.clone() else {
+            return;
+        };
         let target = match &dialog {
-            RemoveDialog::Choose { target } | RemoveDialog::ConfirmFiles { target } => target.clone(),
+            RemoveDialog::Choose { target } | RemoveDialog::ConfirmFiles { target } => {
+                target.clone()
+            }
         };
         let files = self.removable_files(&target);
         let p = self.p.clone();
         let cjk = self.cjk;
+        const W: f32 = 430.0;
 
         enum Action {
             Close,
@@ -717,19 +1334,17 @@ impl DownloadGui {
         }
         let mut action: Option<Action> = None;
 
-        egui::Modal::new(egui::Id::new("hauler-remove-confirm")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.label(
-                RichText::new(l(cjk, "删除记录", "Remove records"))
-                    .size(16.0)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.add_space(10.0);
-
-            match &dialog {
-                RemoveDialog::Choose { .. } => {
-                    let intro: String = match &target {
+        let closed = modal_frame(
+            ctx,
+            &p,
+            "hauler-remove-confirm",
+            l(cjk, "删除记录", "Remove records"),
+            W,
+            |ui| {
+                ui.add_space(6.0);
+                match &dialog {
+                    RemoveDialog::Choose { .. } => {
+                        let intro: String = match &target {
                         RemoveTarget::One(_) => l(
                             cjk,
                             "只删除这条任务记录，已下载的文件默认保留在磁盘上。",
@@ -741,95 +1356,146 @@ impl DownloadGui {
                             format!("Only the {} selected records are removed. Downloaded files stay on disk by default.", ids.len())
                         },
                     };
-                    ui.label(RichText::new(intro).size(12.5).color(p.secondary));
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(l(
-                            cjk,
-                            "要一并删除已下载的文件吗？删除后无法恢复。",
-                            "Also delete the downloaded files? This cannot be undone.",
-                        ))
-                        .size(12.5)
-                        .color(p.text),
-                    );
-                    if files.is_empty() {
-                        ui.add_space(6.0);
+                        ui.label(RichText::new(intro).size(13.0).color(p.secondary));
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new(l(
                                 cjk,
-                                "没有可删除的文件（目录型任务的文件始终保留）。",
-                                "No deletable files (directory outputs are always kept).",
+                                "要一并删除已下载的文件吗？删除后无法恢复。",
+                                "Also delete the downloaded files? This cannot be undone.",
                             ))
-                            .size(11.5)
-                            .color(p.tertiary),
+                            .size(13.0)
+                            .color(p.text),
                         );
-                    }
-                }
-                RemoveDialog::ConfirmFiles { .. } => {
-                    ui.label(
-                        RichText::new(l(
+                        if files.is_empty() {
+                            ui.add_space(10.0);
+                            caption(ui, &p, l(
                             cjk,
-                            "将永久删除以下文件，无法恢复：",
-                            "These files will be permanently deleted:",
-                        ))
-                        .size(12.5)
-                        .color(p.red),
-                    );
-                    ui.add_space(4.0);
-                    for path in files.iter().take(5) {
-                        ui.add(egui::Label::new(RichText::new(path).size(11.5).color(p.secondary)).truncate());
-                    }
-                    if files.len() > 5 {
-                        ui.label(
-                            RichText::new(format!("… +{}", files.len() - 5))
-                                .size(11.5)
-                                .color(p.tertiary),
-                        );
-                    }
-                }
-            }
-
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                if action_button(ui, &p, l(cjk, "取消", "Cancel"), 30.0, ButtonStyle::Quiet, true).clicked() {
-                    action = Some(Action::Close);
-                }
-                match &dialog {
-                    RemoveDialog::Choose { .. } => {
-                        // The safe choice is also the primary and first action.
-                        if action_button(ui, &p, l(cjk, "只删记录", "Records only"), 30.0, ButtonStyle::Primary, true).clicked() {
-                            action = Some(Action::Apply(target.clone(), false));
-                        }
-                        if !files.is_empty()
-                            && ui
-                                .add(egui::Button::new(
-                                    RichText::new(l(cjk, "同时删除文件…", "Also delete files…")).color(p.red),
-                                ))
-                                .clicked()
-                        {
-                            action = Some(Action::Show(RemoveDialog::ConfirmFiles {
-                                target: target.clone(),
-                            }));
+                            "没有可删除的文件：目录型任务（仓库 / BT）的文件始终保留。",
+                            "No deletable files: directory tasks (repo / BT) are always kept.",
+                        ));
                         }
                     }
                     RemoveDialog::ConfirmFiles { .. } => {
-                        if action_button(ui, &p, l(cjk, "返回", "Back"), 30.0, ButtonStyle::Quiet, true).clicked() {
-                            action = Some(Action::Show(RemoveDialog::Choose {
-                                target: target.clone(),
-                            }));
-                        }
-                        if ui
-                            .add(egui::Button::new(
-                                RichText::new(l(cjk, "确认删除文件", "Delete files")).color(p.red),
+                        ui.label(
+                            RichText::new(l(
+                                cjk,
+                                "将永久删除以下文件，无法恢复：",
+                                "These files will be permanently deleted:",
                             ))
-                            .clicked()
-                        {
-                            action = Some(Action::Apply(target.clone(), true));
-                        }
+                            .size(13.0)
+                            .color(p.red),
+                        );
+                        ui.add_space(10.0);
+                        let list_rect = row_rect(ui, (files.len().min(5) * 22 + 20) as f32);
+                        in_rect(ui, list_rect, Layout::top_down(Align::Min), |ui| {
+                            ui.add_space(10.0);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for path in files.iter().take(5) {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(path.as_str()).size(12.0).color(p.secondary),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                            if files.len() > 5 {
+                                ui.add(egui::Label::new(
+                                    RichText::new(format!("… +{}", files.len() - 5))
+                                        .size(12.0)
+                                        .color(p.tertiary),
+                                ));
+                            }
+                        });
                     }
                 }
-            });
-        });
+
+                ui.add_space(22.0);
+                hrow(ui, BTN_H, Layout::left_to_right(Align::Center), |ui| {
+                    let mut danger_label: Option<&str> = None;
+                    match &dialog {
+                        RemoveDialog::Choose { .. } if !files.is_empty() => {
+                            danger_label = Some(l(cjk, "同时删除文件…", "Also delete files…"));
+                        }
+                        RemoveDialog::ConfirmFiles { .. } => {
+                            danger_label = Some(l(cjk, "删除文件", "Delete files"));
+                        }
+                        _ => {}
+                    }
+                    if let Some(label) = danger_label {
+                        let style = if matches!(dialog, RemoveDialog::ConfirmFiles { .. }) {
+                            Btn::DangerSolid
+                        } else {
+                            Btn::Danger
+                        };
+                        if button(ui, &p, Some(Icon::Trash), label, style, true).clicked() {
+                            action = Some(match &dialog {
+                                RemoveDialog::Choose { .. } => {
+                                    Action::Show(RemoveDialog::ConfirmFiles {
+                                        target: target.clone(),
+                                    })
+                                }
+                                _ => Action::Apply(target.clone(), true),
+                            });
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match &dialog {
+                            RemoveDialog::Choose { .. } => {
+                                // The safe choice is also the primary action.
+                                if button_sized(
+                                    ui,
+                                    &p,
+                                    None,
+                                    l(cjk, "只删记录", "Records only"),
+                                    Btn::Primary,
+                                    true,
+                                    Some(108.0),
+                                )
+                                .clicked()
+                                {
+                                    action = Some(Action::Apply(target.clone(), false));
+                                }
+                            }
+                            RemoveDialog::ConfirmFiles { .. } => {
+                                if button_sized(
+                                    ui,
+                                    &p,
+                                    None,
+                                    l(cjk, "返回", "Back"),
+                                    Btn::Secondary,
+                                    true,
+                                    Some(84.0),
+                                )
+                                .clicked()
+                                {
+                                    action = Some(Action::Show(RemoveDialog::Choose {
+                                        target: target.clone(),
+                                    }));
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if button_sized(
+                            ui,
+                            &p,
+                            None,
+                            l(cjk, "取消", "Cancel"),
+                            Btn::Secondary,
+                            true,
+                            Some(84.0),
+                        )
+                        .clicked()
+                        {
+                            action = Some(Action::Close);
+                        }
+                    });
+                });
+            },
+        );
+        if closed {
+            action = Some(Action::Close);
+        }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             action = Some(Action::Close);
@@ -848,11 +1514,15 @@ impl DownloadGui {
         }
     }
 
-    /// One sheet replaces the old "batch mode". Clicking 清除记录 opens the
-    /// list with everything selected; untick what to keep, then either remove
-    /// records (safe) or go through the file-deletion confirmation.
+    // ---------------------------------------------------------- clear records
+
+    /// One sheet for "Clear records": every finished task starts ticked; untick
+    /// what to keep, then either remove records (safe) or go through the
+    /// file-deletion confirmation.
     fn draw_batch_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut rows) = self.batch_picker.clone() else { return };
+        let Some(mut rows) = self.batch_picker.clone() else {
+            return;
+        };
         let p = self.p.clone();
         let cjk = self.cjk;
         let mut cancel = false;
@@ -862,71 +1532,139 @@ impl DownloadGui {
         let selected = rows.iter().filter(|r| r.1).count();
         let ids: Vec<String> = rows.iter().filter(|r| r.1).map(|r| r.0.clone()).collect();
         let file_count = self.removable_files(&RemoveTarget::Many(ids.clone())).len();
+        const W: f32 = 480.0;
 
-        egui::Modal::new(egui::Id::new("hauler-clear-records")).show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.label(
-                RichText::new(l(cjk, "清除记录", "Clear records"))
-                    .size(16.0)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(l(
-                    cjk,
-                    "勾选要删除的记录，文件默认保留。",
-                    "Tick the records to remove. Files are kept by default.",
-                ))
-                .size(12.5)
-                .color(p.secondary),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if action_button(ui, &p, l(cjk, "全选", "Select all"), 26.0, ButtonStyle::Quiet, true).clicked() {
-                    select_all = Some(true);
-                }
-                if action_button(ui, &p, l(cjk, "全不选", "Select none"), 26.0, ButtonStyle::Quiet, true).clicked() {
-                    select_all = Some(false);
-                }
-                ui.label(RichText::new(format!("{} / {}", selected, rows.len())).size(12.0).color(p.secondary));
-            });
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height(240.0)
-                .show(ui, |ui| {
-                    for row in &mut rows {
-                        ui.checkbox(&mut row.1, &row.2);
+        let closed = modal_frame(
+            ctx,
+            &p,
+            "hauler-clear-records",
+            l(cjk, "清除记录", "Clear records"),
+            W,
+            |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(l(
+                        cjk,
+                        "勾选要删除的记录，已下载的文件默认保留。",
+                        "Tick the records to remove. Files are kept by default.",
+                    ))
+                    .size(13.0)
+                    .color(p.secondary),
+                );
+                ui.add_space(14.0);
+                hrow(ui, 28.0, Layout::left_to_right(Align::Center), |ui| {
+                    if text_button(ui, &p, l(cjk, "全选", "Select all")).clicked() {
+                        select_all = Some(true);
                     }
+                    ui.add_space(4.0);
+                    if text_button(ui, &p, l(cjk, "全不选", "Select none")).clicked() {
+                        select_all = Some(false);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} / {}", selected, rows.len()))
+                                .size(12.5)
+                                .color(p.secondary),
+                        );
+                    });
                 });
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if action_button(ui, &p, l(cjk, "取消", "Cancel"), 30.0, ButtonStyle::Quiet, true).clicked() {
-                    cancel = true;
-                }
-                let label = if cjk {
-                    format!("删除所选记录 ({})", selected)
-                } else {
-                    format!("Delete records ({})", selected)
-                };
-                if action_button(ui, &p, &label, 30.0, ButtonStyle::Primary, selected > 0).clicked() {
-                    records = true;
-                }
-                if file_count > 0
-                    && action_button(
-                        ui,
-                        &p,
-                        l(cjk, "同时删除文件…", "Also delete files…"),
-                        30.0,
-                        ButtonStyle::Danger,
-                        selected > 0,
-                    )
-                    .clicked()
-                {
-                    files = true;
-                }
-            });
-        });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("clear-records-list")
+                    .max_height(236.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(W - 24.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for row in &mut rows {
+                            let rect = row_rect(ui, 36.0);
+                            let hovered = ui.rect_contains_pointer(rect);
+                            let fill = if hovered && p.dark {
+                                p.hover
+                            } else if hovered {
+                                p.hover
+                            } else {
+                                p.surface
+                            };
+                            if hovered {
+                                ui.painter().rect_filled(rect, 6, fill);
+                            }
+                            in_rect(ui, rect, Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space(8.0);
+                                if check_box(ui, &p, row.1, false).clicked() {
+                                    row.1 = !row.1;
+                                }
+                                ui.add_space(10.0);
+                                let (name, state) = match row.2.split_once("  ·  ") {
+                                    Some((n, s)) => (n, s),
+                                    None => (row.2.as_str(), ""),
+                                };
+                                let nw = rect.width() - 18.0 - 8.0 - 10.0 - 140.0;
+                                ui.add_sized(
+                                    vec2(nw, 22.0),
+                                    egui::Label::new(RichText::new(name).size(12.5).color(p.text))
+                                        .truncate(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(12.0);
+                                    ui.add_sized(
+                                        vec2(124.0, 22.0),
+                                        egui::Label::new(
+                                            RichText::new(state).size(12.0).color(p.secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                        }
+                    });
+                ui.add_space(22.0);
+                hrow(ui, BTN_H, Layout::left_to_right(Align::Center), |ui| {
+                    if file_count > 0
+                        && button(
+                            ui,
+                            &p,
+                            Some(Icon::Trash),
+                            l(cjk, "同时删除文件…", "Also delete files…"),
+                            Btn::Danger,
+                            selected > 0,
+                        )
+                        .clicked()
+                    {
+                        files = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if cjk {
+                            format!("删除所选记录 ({})", selected)
+                        } else {
+                            format!("Delete records ({})", selected)
+                        };
+                        if button_sized(ui, &p, None, &label, Btn::Primary, selected > 0, None)
+                            .clicked()
+                        {
+                            records = true;
+                        }
+                        ui.add_space(8.0);
+                        if button_sized(
+                            ui,
+                            &p,
+                            None,
+                            l(cjk, "取消", "Cancel"),
+                            Btn::Secondary,
+                            true,
+                            Some(84.0),
+                        )
+                        .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            },
+        );
+        if closed {
+            cancel = true;
+        }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             cancel = true;
@@ -940,6 +1678,7 @@ impl DownloadGui {
                 row.1 = v;
             }
             self.batch_picker = Some(rows);
+            return;
         }
         if records {
             self.remove_many(ids, false);
@@ -948,101 +1687,204 @@ impl DownloadGui {
             self.pending_remove = Some(RemoveDialog::ConfirmFiles {
                 target: RemoveTarget::Many(ids),
             });
+        } else {
+            // Persist the ticks for the next frame.
+            self.batch_picker = Some(rows);
         }
     }
+
+    // -------------------------------------------------------------- settings
 
     /// Preferences sheet. Edited in a draft so Cancel and Esc change nothing,
     /// including the palette: swapping themes mid-edit looks broken.
     fn draw_settings(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.settings_draft.clone() else { return };
+        let Some(mut draft) = self.settings_draft.clone() else {
+            return;
+        };
         let p = self.p.clone();
         let cjk = self.cjk;
         let effective = crate::settings::effective_download_dir(&self.work_dir);
         let mut save = false;
         let mut cancel = false;
+        let mut section = self.settings_section;
+        let saved = self.settings.clone();
+        const W: f32 = 640.0;
+        const NAV_W: f32 = 124.0;
+        const PANE_W: f32 = W - NAV_W - 41.0;
+        const BODY_H: f32 = 316.0;
 
-        egui::Modal::new(egui::Id::new("hauler-settings")).show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.label(
-                RichText::new(l(cjk, "设置", "Settings"))
-                    .size(16.0)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.add_space(12.0);
+        let closed = modal_frame(
+            ctx,
+            &p,
+            "hauler-settings",
+            l(cjk, "设置", "Settings"),
+            W,
+            |ui| {
+                ui.add_space(8.0);
+                ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(NAV_W);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (s, label) in [
+                        (SettingsSection::General, l(cjk, "常规", "General")),
+                        (SettingsSection::Download, l(cjk, "下载", "Download")),
+                        (SettingsSection::Speed, l(cjk, "限速", "Speed")),
+                    ] {
+                        if nav_item(ui, &p, label, section == s) {
+                            section = s;
+                        }
+                    }
+                });
+                ui.add_space(20.0);
+                let line_x = ui.cursor().left();
+                ui.add_space(21.0);
+                ui.vertical(|ui| {
+                    ui.set_width(PANE_W);
+                    let top = ui.cursor().top();
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(match section {
+                            SettingsSection::General => l(cjk, "常规", "General"),
+                            SettingsSection::Download => l(cjk, "下载", "Download"),
+                            SettingsSection::Speed => l(cjk, "限速", "Speed"),
+                        })
+                        .size(15.0)
+                        .color(p.text),
+                    );
+                    ui.add_space(16.0);
 
-            ui.label(RichText::new(l(cjk, "默认下载目录", "Default download folder")).size(12.5).color(p.text));
-            ui.add_space(4.0);
-            field(
-                ui,
-                &p,
-                &mut draft.download_dir,
-                ui.available_width() - 24.0,
-                l(cjk, "留空则使用状态目录（下方路径）", "empty = state directory (path below)"),
-                false,
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "{}: {}",
-                    l(cjk, "当前生效", "effective"),
-                    effective.display()
-                ))
-                .size(11.5)
-                .color(p.tertiary),
-            );
-            ui.add_space(10.0);
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(l(cjk, "默认连接数", "Default connections")).size(12.5).color(p.text));
-                ui.add(egui::DragValue::new(&mut draft.connections).range(1..=64));
+                    match section {
+                        SettingsSection::General => {
+                            form_row(ui, &p, 124.0, l(cjk, "语言", "Language"), |ui| {
+                                let labels = [l(cjk, "跟随系统", "System"), "中文", "English"];
+                                let on = match draft.language {
+                                    Language::System => 0,
+                                    Language::Chinese => 1,
+                                    Language::English => 2,
+                                };
+                                if let Some(i) = segmented(ui, &p, "set-language", &labels, on) {
+                                    draft.language = match i {
+                                        1 => Language::Chinese,
+                                        2 => Language::English,
+                                        _ => Language::System,
+                                    };
+                                }
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "外观", "Appearance"), |ui| {
+                                let labels = [l(cjk, "跟随系统", "System"), l(cjk, "浅色", "Light"), l(cjk, "深色", "Dark")];
+                                let on = match draft.theme {
+                                    Theme::System => 0,
+                                    Theme::Light => 1,
+                                    Theme::Dark => 2,
+                                };
+                                if let Some(i) = segmented(ui, &p, "set-theme", &labels, on) {
+                                    draft.theme = match i {
+                                        1 => Theme::Light,
+                                        2 => Theme::Dark,
+                                        _ => Theme::System,
+                                    };
+                                }
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "下载目录", "Folder"), |ui| {
+                                field(ui, &p, &mut draft.download_dir, ui.available_width(), l(cjk, "留空则使用状态目录", "empty = state directory"), None, Some(Icon::Folder));
+                            });
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("{}: {}", l(cjk, "当前生效", "Effective"), effective.display())).size(12.0).color(p.tertiary));
+                        }
+                        SettingsSection::Download => {
+                            form_row(ui, &p, 124.0, l(cjk, "默认连接数", "Connections"), |ui| {
+                                ui.add_sized(vec2(96.0, 32.0), egui::DragValue::new(&mut draft.connections).range(1..=64).speed(0.25));
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(l(cjk, "新建任务时的并发 Range 请求数", "parallel Range requests per new task")).size(12.0).color(p.tertiary));
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "同名文件", "If exists"), |ui| {
+                                let labels = [l(cjk, "自动重命名", "Auto-rename"), l(cjk, "覆盖", "Overwrite")];
+                                let on = if draft.existing_file == ExistingFile::Overwrite { 1 } else { 0 };
+                                if let Some(i) = segmented(ui, &p, "set-existing", &labels, on) {
+                                    draft.existing_file = if i == 1 { ExistingFile::Overwrite } else { ExistingFile::Rename };
+                                }
+                            });
+                            ui.add_space(16.0);
+                            ui.label(RichText::new(l(cjk, "点击「删除」时", "When Delete is clicked")).size(12.5).color(p.secondary));
+                            ui.add_space(6.0);
+                            for (value, title, desc) in [
+                                (RemoveAction::Ask, l(cjk, "先询问，默认只删记录", "Ask, records only by default"), l(cjk, "最稳妥：文件永远需要第二次确认才会删除", "Safest: files need a second confirmation")),
+                                (RemoveAction::RecordsOnly, l(cjk, "总是只删记录", "Always records only"), l(cjk, "不弹窗，文件原样保留", "No dialog, files are kept")),
+                                (RemoveAction::AskFiles, l(cjk, "先询问，并提供删除文件", "Ask, offer file deletion"), l(cjk, "同默认项，确认框里多一个「删除文件」", "Same as the default, with a delete-files option")),
+                            ] {
+                                if radio_row(ui, &p, title, desc, draft.remove_action == value) {
+                                    draft.remove_action = value;
+                                }
+                            }
+                        }
+                        SettingsSection::Speed => {
+                            form_row(ui, &p, 124.0, l(cjk, "省流", "Throttle"), |ui| {
+                                field(ui, &p, &mut draft.speed_throttle, 120.0, "512K", None, None);
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(l(cjk, "左档：给其它应用让出带宽", "left position: free bandwidth for other apps")).size(12.0).color(p.tertiary));
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "智能", "Smart"), |ui| {
+                                field(ui, &p, &mut draft.max_speed, 120.0, l(cjk, "留空不限速", "empty = unlimited"), None, None);
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(l(cjk, "中档：日常使用的全局限速", "middle position: the everyday global cap")).size(12.0).color(p.tertiary));
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "极速", "Turbo"), |ui| {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(l(cjk, "右档：不限速，新任务连接数拉满 64", "right position: unlimited, 64 connections for new tasks")).size(12.5).color(p.text));
+                            });
+                            ui.add_space(16.0);
+                            caption(ui, &p, l(
+                                cjk,
+                                "底部状态栏的三档开关会实时作用于正在下载的任务，并记住你的选择。",
+                                "The three-way switch in the status bar retunes running downloads live and remembers your choice.",
+                            ));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    caption(ui, &p, l(
+                        cjk,
+                        "不保存 GitHub token：凭据只在本次提交中使用，不会写入配置文件。",
+                        "No GitHub token is stored: credentials are used for this submission only.",
+                    ));
+                    if let Some(e) = &self.settings_error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(e.as_str()).size(12.0).color(p.red));
+                    }
+                    // Footer pinned to the bottom of a fixed-height pane so the
+                    // dialog does not jump when the section changes.
+                    let used = ui.cursor().top() - top;
+                    ui.add_space((BODY_H - used).max(12.0));
+                    hrow(ui, BTN_H, Layout::left_to_right(Align::Center), |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button_sized(ui, &p, None, l(cjk, "保存", "Save"), Btn::Primary, draft != saved, Some(84.0)).clicked() {
+                                save = true;
+                            }
+                            ui.add_space(8.0);
+                            if button_sized(ui, &p, None, l(cjk, "取消", "Cancel"), Btn::Secondary, true, Some(84.0)).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+                // The divider takes the pane's final height, whatever it is.
+                let span = ui.min_rect().y_range();
+                ui.painter().vline(line_x, span, Stroke::new(1.0_f32, p.separator));
             });
-            ui.add_space(10.0);
+            },
+        );
+        if closed {
+            cancel = true;
+        }
+        // Which label set the UI speaks after Save; decided here rather than
+        // inside the closure so `self` is not borrowed from two places at once.
+        let lang_changed = draft.language != self.settings.language;
 
-            ui.label(RichText::new(l(cjk, "默认限速", "Default speed cap")).size(12.5).color(p.text));
-            ui.add_space(4.0);
-            field(
-                ui,
-                &p,
-                &mut draft.max_speed,
-                ui.available_width() - 24.0,
-                l(cjk, "例如 5M，留空不限速", "e.g. 5M; empty = unlimited"),
-                false,
-            );
-            ui.add_space(10.0);
-
-            ui.label(RichText::new(l(cjk, "外观", "Appearance")).size(12.5).color(p.text));
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut draft.theme, Theme::System, l(cjk, "跟随系统", "System"));
-                ui.radio_value(&mut draft.theme, Theme::Light, l(cjk, "浅色", "Light"));
-                ui.radio_value(&mut draft.theme, Theme::Dark, l(cjk, "深色", "Dark"));
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(l(
-                    cjk,
-                    "不保存 GitHub token：凭据只在本次提交中使用，不会写入配置文件。",
-                    "No GitHub token is stored: credentials are used for this submission only, never written to config.",
-                ))
-                .size(11.5)
-                .color(p.tertiary),
-            );
-
-            if let Some(e) = &self.settings_error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(e).size(11.5).color(p.red));
-            }
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if action_button(ui, &p, l(cjk, "取消", "Cancel"), 30.0, ButtonStyle::Quiet, true).clicked() {
-                    cancel = true;
-                }
-                if action_button(ui, &p, l(cjk, "保存", "Save"), 30.0, ButtonStyle::Primary, true).clicked() {
-                    save = true;
-                }
-            });
-        });
-
+        self.settings_section = section;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             cancel = true;
         }
@@ -1053,12 +1895,24 @@ impl DownloadGui {
         }
         if save {
             let draft = draft.sanitized();
-            if !draft.max_speed.is_empty() {
-                if let Err(e) = parse_speed(&draft.max_speed) {
-                    self.settings_error = Some(format!("{}: {}", l(cjk, "限速格式错误", "bad speed cap"), e));
-                    self.settings_draft = Some(draft);
-                    return;
+            let caps = [draft.max_speed.clone(), draft.speed_throttle.clone()];
+            let mut bad_cap = None;
+            for cap in &caps {
+                if !cap.is_empty() {
+                    if let Err(e) = parse_speed(cap) {
+                        bad_cap = Some(e);
+                        break;
+                    }
                 }
+            }
+            if let Some(e) = bad_cap {
+                self.settings_error = Some(format!(
+                    "{}: {}",
+                    l(cjk, "限速格式错误", "bad speed cap"),
+                    e
+                ));
+                self.settings_draft = Some(draft);
+                return;
             }
             if let Err(e) = crate::settings::save(&self.work_dir, &draft) {
                 self.settings_error = Some(e.to_string());
@@ -1070,165 +1924,330 @@ impl DownloadGui {
                 Theme::Light => false,
                 Theme::Dark => true,
             };
-            let palette = if dark { Palette::dark() } else { Palette::light() };
-            apply_style(ctx, &palette, dark);
+            let palette = if dark {
+                Palette::dark()
+            } else {
+                Palette::light()
+            };
+            apply_style(ctx, &palette);
             self.p = palette;
-            self.connections = draft.connections;
-            self.speed_input = draft.max_speed.clone();
+            if lang_changed {
+                self.cjk = match draft.language {
+                    Language::System => install_fonts(ctx),
+                    Language::Chinese => true,
+                    Language::English => false,
+                };
+            }
+            // Re-apply the cap in case smart/throttle values changed.
+            self.app
+                .set_speed(match parse_speed(draft.profile_speed()) {
+                    Ok(n) => n as i64,
+                    Err(_) => -1,
+                });
+            self.speed_profile = draft.speed_profile;
             self.settings = draft;
             self.settings_draft = None;
             self.settings_error = None;
             self.set_status(l(cjk, "设置已保存", "Settings saved"));
+        } else {
+            self.settings_draft = Some(draft);
         }
     }
 
+    // ------------------------------------------------------------- actions
+
+    /// Run an action on every selected task. `start` spawns (network); pause and
+    /// cancel only touch local state, so blocking here is safe.
     fn action_on_selected(&mut self, action: &str) {
-        let Some(id) = self.selected.clone() else { return };
-        let cjk = self.cjk;
+        let ids: Vec<String> = self.selected.iter().cloned().collect();
+        if ids.is_empty() {
+            return;
+        }
         let app = self.app.clone();
         match action {
             "start" => {
-                let spawn_id = id.clone();
-                self.rt.spawn(async move {
-                    let _ = app.start(&spawn_id).await;
-                });
+                for id in ids {
+                    let task_app = app.clone();
+                    self.rt.spawn(async move {
+                        let _ = task_app.start(&id).await;
+                    });
+                }
                 self.set_status("");
             }
-            // pause/cancel only touch in-memory state - no network, safe to block.
             "pause" => {
-                let _ = self.rt.block_on(app.pause(&id));
+                for id in &ids {
+                    let _ = self.rt.block_on(app.pause(id));
+                }
             }
             "cancel" => {
-                let _ = self.rt.block_on(app.cancel(&id));
+                for id in &ids {
+                    let _ = self.rt.block_on(app.cancel(id));
+                }
             }
             "reveal" => {
-                if let Some(t) = self.tasks.iter().find(|t| t.task_id == id) {
-                    reveal_in_file_manager(&t.path);
+                // Revealing many folders at once is noisy; open the first only.
+                if let Some(id) = ids.first() {
+                    if let Some(t) = self.tasks.iter().find(|t| &t.task_id == id) {
+                        reveal_in_file_manager(&t.path);
+                    }
                 }
             }
             _ => {}
         }
-        let _ = cjk;
         self.refresh();
     }
 
-    fn selected_task(&self) -> Option<&TaskResult> {
-        let id = self.selected.as_deref()?;
-        self.tasks.iter().find(|t| t.task_id == id)
+    /// Apply a slider position: push the cap into the running engine and
+    /// persist it so a GUI restart keeps the same policy.
+    fn apply_speed_profile(&mut self, profile: SpeedProfile) {
+        let cap = match parse_speed(self.settings.profile_speed_for(profile)) {
+            Ok(n) => n as i64,
+            Err(_) => -1,
+        };
+        self.app.set_speed(cap);
+        self.settings.speed_profile = profile;
+        let _ = crate::settings::save(&self.work_dir, &self.settings);
+    }
+
+    /// Run pause / resume / cancel on one task straight from its row, without
+    /// touching the multi-selection.
+    fn act_on(&mut self, id: &str, action: &str) {
+        let app = self.app.clone();
+        match action {
+            "start" => {
+                let id = id.to_owned();
+                self.rt.spawn(async move {
+                    let _ = app.start(&id).await;
+                });
+                self.set_status("");
+            }
+            "pause" => {
+                let _ = self.rt.block_on(app.pause(id));
+            }
+            _ => {
+                let _ = self.rt.block_on(app.cancel(id));
+            }
+        }
+        self.refresh();
+    }
+
+    /// Selected tasks in display order, cloned so callers can freely mutate
+    /// `self` (e.g. open a dialog) without fighting the borrow checker.
+    fn selected_tasks(&self) -> Vec<TaskResult> {
+        self.tasks
+            .iter()
+            .filter(|t| self.selected.contains(&t.task_id))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(debug_assertions)]
+    fn snapshot_step(&mut self, ctx: &egui::Context) {
+        let Some((path, frame)) = self.snapshot.clone() else {
+            return;
+        };
+        self.snapshot = Some((path.clone(), frame + 1));
+        // Let layout settle for a few frames (fonts, first data poll) before
+        // asking the renderer for the framebuffer.
+        if frame == 4 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = shot {
+            let mut raw = Vec::with_capacity(8 + img.pixels.len() * 4);
+            raw.extend_from_slice(&(img.size[0] as u32).to_le_bytes());
+            raw.extend_from_slice(&(img.size[1] as u32).to_le_bytes());
+            for px in &img.pixels {
+                raw.extend_from_slice(&px.to_array());
+            }
+            let _ = std::fs::write(&path, raw);
+            std::process::exit(0);
+        }
+        ctx.request_repaint();
     }
 }
 
-// ------------------------------------------------------------------ painting
+// ------------------------------------------------------------------ widgets
 
-// ------------------------------------------------------------------ painting
-
-/// A filled gear (eight teeth + a ring), not the "sun with rays" outline that
-/// read as a brightness control in the first screenshot.
-fn gear_button(ui: &mut egui::Ui, p: &Palette, size: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let c = if resp.hovered() { p.text } else { p.secondary };
-    let center = rect.center();
-    let s = size / 28.0;
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::TAU / 8.0 + std::f32::consts::FRAC_PI_8;
-        let d = Vec2::new(a.cos(), a.sin());
-        let t = Vec2::new(-d.y, d.x);
-        let inner = center + d * (5.3 * s);
-        let outer = center + d * (8.4 * s);
-        ui.painter().add(egui::Shape::convex_polygon(
-            vec![inner + t * 1.8 * s, outer + t * 1.5 * s, outer - t * 1.5 * s, inner - t * 1.8 * s],
-            c,
-            Stroke::NONE,
-        ));
-    }
-    ui.painter().circle_filled(center, 6.3 * s, c);
-    ui.painter().circle_filled(center, 2.6 * s, p.surface);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
+/// Run `add` in a child `Ui` bound to `rect`. Nothing is allocated in the
+/// parent: this is pure positioning.
+fn in_rect<R>(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    layout: Layout,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    add(&mut child)
 }
 
-/// Circular delete affordance. The rectangle is allocated even when hidden, so
-/// revealing it on hover NEVER moves "Open" or the status text.
-fn hover_delete(ui: &mut egui::Ui, p: &Palette, visible: bool, size: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::splat(size),
-        if visible { Sense::click() } else { Sense::hover() },
-    );
-    if !visible {
-        return false;
-    }
-    let c = p.control;
-    ui.painter().circle_filled(
-        rect.center(),
-        size * 0.5,
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150),
-    );
-    let st = Stroke::new(1.8_f32, p.red);
-    let r = size * 0.22;
-    ui.painter().line_segment(
-        [rect.center() + Vec2::new(-r, -r), rect.center() + Vec2::new(r, r)],
-        st,
-    );
-    ui.painter().line_segment(
-        [rect.center() + Vec2::new(r, -r), rect.center() + Vec2::new(-r, r)],
-        st,
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
+/// Claim a full-width band of the parent and return it. The band is finite, so
+/// a `Layout::Center` child inside it centres on the band - never on whatever
+/// (possibly infinite) rect the parent happened to have.
+fn row_rect(ui: &mut egui::Ui, h: f32) -> Rect {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    rect
+}
+
+fn hrow<R>(ui: &mut egui::Ui, h: f32, layout: Layout, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let rect = row_rect(ui, h);
+    in_rect(ui, rect, layout, add)
+}
+
+/// A full-width hairline that allocates its own 1 px.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Btn {
+    Primary,
+    Secondary,
+    /// No fill until hovered.
+    Ghost,
+    /// Destructive, red text, no fill until hovered.
+    Danger,
+    /// Destructive and filled: the "yes, delete the files" confirmation.
+    DangerSolid,
 }
 
 #[derive(Clone, Copy)]
-enum ButtonStyle {
-    Primary,
-    Quiet,
-    Danger,
+enum Icon {
+    Plus,
+    Download,
+    Gear,
+    Link,
+    Key,
+    Pause,
+    Play,
+    X,
+    Trash,
+    Folder,
+    Copy,
+    ChevronDown,
+    Search,
+    Check,
+    List,
 }
 
-/// One button implementation for the whole window: fixed height, vertically
-/// centred text, no `small_button` clipping its glyphs.
-fn action_button(
+fn button(
     ui: &mut egui::Ui,
     p: &Palette,
+    icon: Option<Icon>,
     text: &str,
-    height: f32,
-    style: ButtonStyle,
+    style: Btn,
     enabled: bool,
 ) -> egui::Response {
+    button_sized(ui, p, icon, text, style, enabled, None)
+}
+
+/// One button implementation for the whole window: fixed height, content
+/// centred, no `small_button` clipping its glyphs.
+fn button_sized(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icon: Option<Icon>,
+    text: &str,
+    style: Btn,
+    enabled: bool,
+    min_w: Option<f32>,
+) -> egui::Response {
     let fg = match style {
-        ButtonStyle::Quiet => p.text,
-        _ => Color32::WHITE,
+        Btn::Primary => Color32::WHITE,
+        Btn::Danger | Btn::DangerSolid => p.red,
+        _ => p.text,
     };
+    let text_col = if enabled { fg } else { p.tertiary };
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(12.5), fg);
-    let size = Vec2::new(galley.size().x + 22.0, height);
-    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let fill = if !enabled {
-        p.control
-    } else {
-        match style {
-            ButtonStyle::Primary => {
-                if resp.is_pointer_button_down_on() { p.accent.gamma_multiply(0.8) }
-                else if resp.hovered() { p.accent.gamma_multiply(0.92) }
-                else { p.accent }
+        .layout_no_wrap(text.to_owned(), font(13.0), text_col);
+    let icon_w = if icon.is_some() { 16.0 + 6.0 } else { 0.0 };
+    let content = icon_w + galley.size().x;
+    let w = (content + 28.0).max(min_w.unwrap_or(0.0));
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(w, BTN_H),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let hovered = enabled && resp.hovered();
+    let fill = match (style, enabled) {
+        (_, false) => alpha(p.control, 150),
+        (Btn::Primary, true) => {
+            if pressed {
+                p.accent_down
+            } else if hovered {
+                p.accent_hover
+            } else {
+                p.accent
             }
-            ButtonStyle::Quiet => {
-                if resp.hovered() { p.control_hover } else { p.control }
+        }
+        (Btn::Secondary, true) => {
+            if pressed {
+                p.control_active
+            } else if hovered {
+                p.control_hover
+            } else {
+                p.control
             }
-            ButtonStyle::Danger => {
-                if resp.hovered() { p.red } else { p.red.gamma_multiply(0.82) }
+        }
+        (Btn::Ghost, true) => {
+            if pressed {
+                alpha(p.text, 30)
+            } else if hovered {
+                alpha(p.text, 16)
+            } else {
+                Color32::TRANSPARENT
+            }
+        }
+        (Btn::Danger, true) => {
+            if pressed {
+                alpha(p.red, 46)
+            } else if hovered {
+                alpha(p.red, 30)
+            } else {
+                Color32::TRANSPARENT
+            }
+        }
+        (Btn::DangerSolid, true) => {
+            if pressed {
+                p.red.gamma_multiply(0.82)
+            } else if hovered {
+                p.red.gamma_multiply(0.92)
+            } else {
+                p.red
             }
         }
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 8, fill);
+    }
+    let x0 = rect.center().x - content * 0.5;
+    let cy = rect.center().y;
+    if let Some(ic) = icon {
+        let icol = match (style, enabled) {
+            (Btn::Primary, true) => Color32::WHITE,
+            (Btn::Danger, true) | (Btn::DangerSolid, true) => {
+                if matches!(style, Btn::DangerSolid) {
+                    Color32::WHITE
+                } else {
+                    p.red
+                }
+            }
+            (_, true) => p.text,
+            _ => p.tertiary,
+        };
+        draw_icon(ui.painter(), ic, pos2(x0 + 8.0, cy), icol, fill);
+    }
     ui.painter().galley(
-        rect.center() - galley.size() * 0.5,
+        pos2(x0 + icon_w, cy - galley.size().y * 0.5),
         galley,
-        if enabled { fg } else { p.tertiary },
+        text_col,
     );
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1236,118 +2255,791 @@ fn action_button(
     resp
 }
 
-/// A text field drawn as an Apple "well": filled, rounded, borderless until it
-/// has focus, when a 2px accent ring appears. egui's own `TextEdit` frame uses
+/// Text-only button, for the small "select all / none" links in a sheet.
+fn text_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font(12.5), p.accent);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 12.0, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 6, alpha(p.accent, if p.dark { 40 } else { 22 }));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.accent,
+    );
+    resp
+}
+
+/// Square icon button. `hover_fill` is the wash shown under the glyph.
+fn icon_button(ui: &mut egui::Ui, p: &Palette, icon: Icon, visible: bool) -> egui::Response {
+    icon_button_on(ui, p, icon, visible, p.hover)
+}
+
+fn icon_button_on(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icon: Icon,
+    visible: bool,
+    hover_fill: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(28.0, 28.0),
+        if visible {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if visible {
+        let hovered = resp.hovered();
+        let col = if hovered { p.text } else { p.secondary };
+        if hovered {
+            ui.painter().circle_filled(rect.center(), 14.0, hover_fill);
+        }
+        draw_icon(ui.painter(), icon, rect.center(), col, hover_fill);
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    resp
+}
+
+/// A 16 px check box drawn by hand: egui's own takes its fill from
+/// `WidgetVisuals::bg_fill`, which is exactly the knob that produced white
+/// squares in dark mode.
+fn check_box(ui: &mut egui::Ui, p: &Palette, checked: bool, mixed: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+    let r = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
+    let hovered = resp.hovered();
+    let on = checked || mixed;
+    let (fill, ring) = if on {
+        let f = if hovered && resp.is_pointer_button_down_on() {
+            p.accent_down
+        } else {
+            p.accent
+        };
+        (f, Stroke::NONE)
+    } else {
+        let ring_col = if hovered { p.secondary } else { p.tertiary };
+        (Color32::TRANSPARENT, Stroke::new(1.5_f32, ring_col))
+    };
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(r, 4, fill);
+    }
+    if ring != Stroke::NONE {
+        painter.rect_stroke(r, 4, ring, egui::StrokeKind::Inside);
+    }
+    let white = Stroke::new(1.8_f32, Color32::WHITE);
+    if mixed {
+        painter.add(egui::Shape::hline(
+            r.left() + 4.5..=r.right() - 4.5,
+            r.center().y,
+            white,
+        ));
+    } else if checked {
+        painter.add(egui::Shape::line(
+            vec![
+                pos2(r.left() + 3.6, r.center().y + 0.5),
+                pos2(r.left() + 6.8, r.bottom() - 4.3),
+                pos2(r.right() - 4.0, r.top() + 5.0),
+            ],
+            white,
+        ));
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// A segment strip: a track, one raised pill and N clickable cells. Returns
+/// the clicked index. The pill glides between segments.
+#[allow(clippy::type_complexity)]
+fn segmented_core(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id: egui::Id,
+    widths: &[f32],
+    h: f32,
+    selected: usize,
+    paint: impl Fn(&mut egui::Ui, Rect, usize, bool, egui::Response),
+) -> Option<usize> {
+    let track_w: f32 = widths.iter().sum();
+    let (rect, _) = ui.allocate_exact_size(vec2(track_w, h), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, p.control);
+
+    let x_at = |i: usize| rect.left() + widths[..i].iter().sum::<f32>();
+    let pill_x = ui
+        .ctx()
+        .animate_value_with_time(id.with("pill-x"), x_at(selected), 0.12);
+    let inset = 2.0;
+    let pill = Rect::from_min_max(
+        pos2(pill_x + inset, rect.top() + inset),
+        pos2(pill_x + widths[selected] - inset, rect.bottom() - inset),
+    );
+    painter.rect_filled(
+        pill.translate(vec2(0.0, 1.0)),
+        7,
+        Color32::from_black_alpha(if p.dark { 90 } else { 20 }),
+    );
+    painter.rect_filled(pill, 7, p.surface);
+
+    let mut clicked = None;
+    let mut x = rect.left();
+    for (i, &w) in widths.iter().enumerate() {
+        let cell = Rect::from_min_max(pos2(x, rect.top()), pos2(x + w, rect.bottom()));
+        let resp = ui.interact(cell, id.with(i), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+        paint(ui, cell, i, i == selected, resp);
+        x += w;
+    }
+    clicked
+}
+
+/// Segment strip over plain labels.
+fn segmented(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id_salt: &'static str,
+    labels: &[&str],
+    selected: usize,
+) -> Option<usize> {
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|t| {
+            ui.painter()
+                .layout_no_wrap((*t).to_owned(), font(12.5), p.text)
+                .size()
+                .x
+                + 24.0
+        })
+        .collect();
+    segmented_core(
+        ui,
+        p,
+        egui::Id::new(id_salt),
+        &widths,
+        30.0,
+        selected,
+        |ui, cell, i, on, _resp| {
+            let g = ui.painter().layout_no_wrap(
+                labels[i].to_owned(),
+                font(12.5),
+                if on { p.accent } else { p.secondary },
+            );
+            ui.painter().galley(
+                pos2(
+                    cell.center().x - g.size().x * 0.5,
+                    cell.center().y - g.size().y * 0.5,
+                ),
+                g,
+                Color32::PLACEHOLDER,
+            );
+        },
+    )
+}
+
+/// Dropdown menu: a secondary button that unfolds a popup list. `open` is the
+/// caller's state; this only draws and reports the chosen index.
+fn dropdown(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id: egui::Id,
+    label: &str,
+    open: &mut bool,
+    items: &[(&str, Option<bool>)],
+) -> Option<usize> {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font(13.0), p.text);
+    let w = g.size().x + 28.0 + 20.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, BTN_H), Sense::click());
+    let fill = if *open || resp.is_pointer_button_down_on() {
+        p.control_active
+    } else if resp.hovered() {
+        p.control_hover
+    } else {
+        p.control
+    };
+    ui.painter().rect_filled(rect, 8, fill);
+    ui.painter().galley(
+        pos2(rect.left() + 14.0, rect.center().y - g.size().y * 0.5),
+        g,
+        p.text,
+    );
+    draw_icon(
+        ui.painter(),
+        Icon::ChevronDown,
+        pos2(rect.right() - 15.0, rect.center().y),
+        p.secondary,
+        fill,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *open = !*open;
+    }
+    if !*open {
+        return None;
+    }
+
+    let menu_w = items
+        .iter()
+        .map(|(t, _)| {
+            ui.painter()
+                .layout_no_wrap((*t).to_owned(), font(12.5), p.text)
+                .size()
+                .x
+                + 48.0
+        })
+        .fold(rect.width() - 16.0, f32::max);
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.left_bottom() + vec2(0.0, 6.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .show(ui, |ui| {
+                    ui.set_width(menu_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let mut chosen = None;
+                    for (i, (text, checked)) in items.iter().enumerate() {
+                        let r = row_rect(ui, 28.0);
+                        let item = ui.interact(r, id.with(("item", i)), Sense::click());
+                        let hov = item.hovered();
+                        if hov {
+                            ui.painter().rect_filled(
+                                r,
+                                6,
+                                alpha(p.accent, if p.dark { 52 } else { 30 }),
+                            );
+                        }
+                        ui.painter().text(
+                            pos2(r.left() + 10.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            *text,
+                            font(12.5),
+                            if hov { p.text } else { p.secondary },
+                        );
+                        if *checked == Some(true) {
+                            draw_icon(
+                                ui.painter(),
+                                Icon::Check,
+                                pos2(r.right() - 14.0, r.center().y),
+                                p.accent,
+                                Color32::TRANSPARENT,
+                            );
+                        }
+                        if item.clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                    chosen
+                })
+                .inner
+        });
+    if let Some(i) = area.inner {
+        *open = false;
+        ui.ctx().request_repaint();
+        return Some(i);
+    }
+    // An outside press or Escape folds the menu again.
+    let menu_rect = area.response.rect;
+    let dismiss = ui.input(|i| {
+        i.key_pressed(egui::Key::Escape)
+            || (i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| !menu_rect.contains(pos) && !rect.contains(pos)))
+    });
+    if dismiss {
+        *open = false;
+    }
+    None
+}
+
+/// A text field drawn as an Apple "well": filled, rounded, a hairline border
+/// that turns into an accent ring on focus. egui's own `TextEdit` frame uses
 /// `extreme_bg_color`, which on a white surface is invisible - hence this.
+#[allow(clippy::too_many_arguments)]
 fn field(
     ui: &mut egui::Ui,
     p: &Palette,
     buf: &mut String,
     width: f32,
     hint: &str,
-    password: bool,
+    id: Option<egui::Id>,
+    leading: Option<Icon>,
 ) -> egui::Response {
-    let inner = egui::Frame::NONE
-        .fill(p.field)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            let mut te = egui::TextEdit::singleline(buf)
-                .frame(false)
-                .desired_width(width)
-                .hint_text(RichText::new(hint).color(p.tertiary));
-            if password {
-                te = te.password(true);
-            }
-            ui.add(te)
-        });
-    // Focus ring after the fact: the response only exists once the field is laid out.
-    if inner.inner.has_focus() {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, p.field);
+    painter.rect_stroke(
+        rect,
+        8,
+        Stroke::new(1.0_f32, if hovered { p.secondary } else { p.field_stroke }),
+        egui::StrokeKind::Inside,
+    );
+    let lead = if leading.is_some() { 24.0 } else { 0.0 };
+    let resp = in_rect(ui, rect, Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(12.0);
+        if let Some(ic) = leading {
+            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            draw_icon(ui.painter(), ic, r.center(), p.tertiary, p.field);
+            ui.add_space(8.0);
+        }
+        let mut te = egui::TextEdit::singleline(buf)
+            .frame(false)
+            .desired_width(width - 24.0 - lead)
+            .vertical_align(Align::Center)
+            .hint_text(RichText::new(hint).size(13.0).color(p.tertiary));
+        if let Some(id) = id {
+            te = te.id(id);
+        }
+        ui.add(te)
+    });
+    if resp.has_focus() {
         ui.painter().rect_stroke(
-            inner.response.rect,
-            CornerRadius::same(8),
+            rect,
+            8,
             Stroke::new(2.0_f32, p.accent),
             egui::StrokeKind::Inside,
         );
     }
-    inner.inner
+    resp
 }
 
-/// Disclosure chevron, drawn as two strokes. U+203A came out as a stray comma
-/// with the bundled SF face, and a glyph that is wrong is worse than none.
-fn chevron(ui: &mut egui::Ui, open: bool, color: Color32) -> egui::Rect {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-    let c = rect.center();
-    let r = 3.2;
-    let pts = if open {
-        vec![
-            egui::pos2(c.x - r, c.y - r * 0.5),
-            egui::pos2(c.x, c.y + r * 0.6),
-            egui::pos2(c.x + r, c.y - r * 0.5),
-        ]
-    } else {
-        vec![
-            egui::pos2(c.x - r * 0.5, c.y - r),
-            egui::pos2(c.x + r * 0.6, c.y),
-            egui::pos2(c.x - r * 0.5, c.y + r),
-        ]
-    };
-    ui.painter()
-        .add(egui::Shape::line(pts, Stroke::new(1.4_f32, color)));
-    rect
+/// Dialog shell shared by every sheet: dimmed backdrop (egui's Modal blocks
+/// clicks behind it), a rounded card with one hairline, a title row with a
+/// close button. Returns `true` when that button was clicked.
+fn modal_frame(
+    ctx: &egui::Context,
+    p: &Palette,
+    id: &'static str,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut close = false;
+    egui::Modal::new(egui::Id::new(id))
+        .backdrop_color(p.dim)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.surface)
+                .corner_radius(14)
+                .stroke(Stroke::new(1.0_f32, p.separator))
+                .inner_margin(Margin::same(22))
+                .shadow(shadow(if p.dark { 170 } else { 60 }, 40)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            hrow(ui, 26.0, Layout::right_to_left(Align::Center), |ui| {
+                if icon_button_on(ui, p, Icon::X, true, p.control).clicked() {
+                    close = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new(title).size(16.0).color(p.text));
+                });
+            });
+            body(ui);
+        });
+    close
 }
 
-/// One word of the section-header statistic. Han and digits share a family and
-/// a size so the whole run sits on one baseline; spacing between the parts is
-/// explicit pixels rather than a space glyph, which the fallback face renders
-/// about one pixel wide.
-fn stat(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.label(
-        RichText::new(text)
-            .size(11.5)
-            .color(color)
-            .family(FontFamily::Name(CJK_UI.into())),
+/// Label on the left, control on the right, one 36 px line.
+fn form_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label_w: f32,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    hrow(ui, 36.0, Layout::left_to_right(Align::Center), |ui| {
+        ui.add_sized(
+            vec2(label_w, 30.0),
+            egui::Label::new(RichText::new(label).size(12.5).color(p.secondary)),
+        );
+        ui.add_space(8.0);
+        add(ui);
+    });
+}
+
+fn caption(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    ui.add(egui::Label::new(
+        RichText::new(text).size(11.5).color(p.tertiary),
+    ));
+}
+
+/// A fold-out header. Returns `true` when toggled.
+fn disclosure(ui: &mut egui::Ui, p: &Palette, label: &str, open: bool) -> bool {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font(12.5), p.secondary);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 6, alpha(p.text, if p.dark { 24 } else { 14 }));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    draw_chevron(
+        ui.painter(),
+        pos2(rect.left() + 9.0, rect.center().y),
+        open,
+        p.secondary,
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 22.0, rect.center().y - g.size().y * 0.5),
+        g,
+        p.secondary,
+    );
+    resp.clicked()
+}
+
+/// One entry of the settings side navigation.
+fn nav_item(ui: &mut egui::Ui, p: &Palette, label: &str, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 6, alpha(p.accent, if p.dark { 52 } else { 28 }));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 6, p.hover);
+    }
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font(12.5),
+        if selected { p.accent } else { p.text },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// A titled radio option with a one-line description.
+fn radio_row(ui: &mut egui::Ui, p: &Palette, title: &str, desc: &str, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 8, alpha(p.accent, if p.dark { 46 } else { 24 }));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 8, p.hover);
+    }
+    let cc = pos2(rect.left() + 18.0, rect.center().y);
+    ui.painter().circle_stroke(
+        cc,
+        7.5,
+        Stroke::new(1.5_f32, if selected { p.accent } else { p.tertiary }),
+    );
+    if selected {
+        ui.painter().circle_filled(cc, 4.0, p.accent);
+    }
+    let cy = rect.center().y;
+    ui.painter().text(
+        pos2(rect.left() + 36.0, cy - 8.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        font(12.5),
+        p.text,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 36.0, cy + 9.0),
+        egui::Align2::LEFT_CENTER,
+        desc,
+        font(11.5),
+        p.tertiary,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+// -------------------------------------------------------------------- icons
+
+/// Stroke icons on a 16 px grid, drawn with the painter so no font needs the
+/// glyph (the CJK face has none of them) and they stay crisp at any DPI.
+/// `bg` is the colour behind the icon, used to occlude overlapping outlines.
+fn draw_icon(painter: &egui::Painter, icon: Icon, c: Pos2, col: Color32, bg: Color32) {
+    let st = Stroke::new(1.6_f32, col);
+    match icon {
+        Icon::Plus => {
+            painter.add(egui::Shape::line(
+                vec![c + vec2(-4.5, 0.0), c + vec2(4.5, 0.0)],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(0.0, -4.5), c + vec2(0.0, 4.5)],
+                st,
+            ));
+        }
+        Icon::Download => {
+            painter.add(egui::Shape::line(
+                vec![c + vec2(0.0, -6.5), c + vec2(0.0, 3.6)],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-4.2, -0.6),
+                    c + vec2(0.0, 3.6),
+                    c + vec2(4.2, -0.6),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(-6.2, 6.4), c + vec2(6.2, 6.4)],
+                st,
+            ));
+        }
+        Icon::Gear => draw_gear(painter, c, 17.0, col, bg),
+        Icon::Link => {
+            let s = Stroke::new(1.5_f32, col);
+            let left = stadium(c + vec2(-2.8, 0.0), 9.0, 7.2);
+            let right = stadium(c + vec2(2.8, 0.0), 9.0, 7.2);
+            painter.add(egui::Shape::closed_line(left, s));
+            painter.add(egui::Shape::convex_polygon(right.clone(), bg, Stroke::NONE));
+            painter.add(egui::Shape::closed_line(right, s));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(-3.2, 0.0), c + vec2(3.2, 0.0)],
+                s,
+            ));
+        }
+        Icon::Key => {
+            painter.add(egui::Shape::circle_stroke(
+                c + vec2(-3.6, 0.0),
+                2.7,
+                Stroke::new(1.5_f32, col),
+            ));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(-0.9, 0.0), c + vec2(6.2, 0.0), c + vec2(6.2, 2.4)],
+                Stroke::new(1.5_f32, col),
+            ));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(3.4, 0.0), c + vec2(3.4, 2.2)],
+                Stroke::new(1.5_f32, col),
+            ));
+        }
+        Icon::Pause => {
+            painter.add(egui::Shape::vline(
+                c.x - 2.5,
+                egui::Rangef::new(c.y - 4.6, c.y + 4.6),
+                Stroke::new(2.0_f32, col),
+            ));
+            painter.add(egui::Shape::vline(
+                c.x + 2.5,
+                egui::Rangef::new(c.y - 4.6, c.y + 4.6),
+                Stroke::new(2.0_f32, col),
+            ));
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    c + vec2(-2.6, -5.2),
+                    c + vec2(5.4, 0.0),
+                    c + vec2(-2.6, 5.2),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        Icon::X => {
+            painter.add(egui::Shape::line(
+                vec![c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)],
+                Stroke::new(1.7_f32, col),
+            ));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(4.0, -4.0), c + vec2(-4.0, 4.0)],
+                Stroke::new(1.7_f32, col),
+            ));
+        }
+        Icon::Trash => {
+            let thin = Stroke::new(1.4_f32, col);
+            painter.add(egui::Shape::hline(c.x - 5.6..=c.x + 5.6, c.y - 3.6, st));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(-1.6, -5.8), c + vec2(1.6, -5.8)],
+                thin,
+            ));
+            let body = Rect::from_center_size(c + vec2(0.0, 1.2), vec2(8.2, 9.6));
+            painter.rect_stroke(body, 2, thin, egui::StrokeKind::Inside);
+            painter.add(egui::Shape::vline(
+                c.x - 1.6,
+                egui::Rangef::new(c.y - 0.8, c.y + 3.4),
+                thin,
+            ));
+            painter.add(egui::Shape::vline(
+                c.x + 1.6,
+                egui::Rangef::new(c.y - 0.8, c.y + 3.4),
+                thin,
+            ));
+        }
+        Icon::Folder => {
+            let thin = Stroke::new(1.5_f32, col);
+            let body = Rect::from_center_size(c + vec2(0.0, 1.6), vec2(12.6, 9.0));
+            painter.rect_stroke(body, 2, thin, egui::StrokeKind::Inside);
+            let tab_y = body.top() - 2.6;
+            painter.add(egui::Shape::line(
+                vec![
+                    pos2(body.left() + 1.0, tab_y),
+                    pos2(body.left() + 5.2, tab_y),
+                    pos2(body.left() + 6.8, body.top()),
+                ],
+                thin,
+            ));
+        }
+        Icon::Copy => {
+            let thin = Stroke::new(1.4_f32, col);
+            let back = Rect::from_center_size(c + vec2(-1.8, -1.8), vec2(9.4, 9.4));
+            let front = Rect::from_center_size(c + vec2(1.8, 1.8), vec2(9.4, 9.4));
+            painter.rect_stroke(back, 2, thin, egui::StrokeKind::Inside);
+            painter.rect_filled(front, 2, bg);
+            painter.rect_stroke(front, 2, thin, egui::StrokeKind::Inside);
+        }
+        Icon::ChevronDown => draw_chevron(painter, c, false, col),
+        Icon::Check => {
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-4.2, 0.2),
+                    c + vec2(-1.2, 3.2),
+                    c + vec2(4.4, -3.2),
+                ],
+                Stroke::new(1.8_f32, col),
+            ));
+        }
+        Icon::List => {
+            painter.add(egui::Shape::hline(c.x - 6.0..=c.x - 3.0, c.y - 4.0, st));
+            painter.add(egui::Shape::hline(c.x - 6.0..=c.x - 3.0, c.y, st));
+            painter.add(egui::Shape::hline(c.x - 6.0..=c.x - 3.0, c.y + 4.0, st));
+            painter.add(egui::Shape::hline(c.x - 0.5..=c.x + 6.0, c.y - 4.0, st));
+            painter.add(egui::Shape::hline(c.x - 0.5..=c.x + 6.0, c.y, st));
+            painter.add(egui::Shape::hline(c.x - 0.5..=c.x + 6.0, c.y + 4.0, st));
+        }
+        Icon::Search => {
+            painter.add(egui::Shape::circle_stroke(c + vec2(-1.4, -1.4), 4.6, st));
+            painter.add(egui::Shape::line(
+                vec![c + vec2(2.0, 2.0), c + vec2(5.8, 5.8)],
+                st,
+            ));
+        }
+    }
+}
+
+/// A filled gear (eight teeth + a ring), not the "sun with rays" outline that
+/// read as a brightness control in the first screenshot.
+fn draw_gear(painter: &egui::Painter, center: Pos2, size: f32, col: Color32, hole: Color32) {
+    let s = size / 28.0;
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0 + std::f32::consts::FRAC_PI_8;
+        let d = vec2(a.cos(), a.sin());
+        let t = Vec2::new(-d.y, d.x);
+        let inner = center + d * (5.3 * s);
+        let outer = center + d * (8.4 * s);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                inner + t * 1.8 * s,
+                outer + t * 1.5 * s,
+                outer - t * 1.5 * s,
+                inner - t * 1.8 * s,
+            ],
+            col,
+            Stroke::NONE,
+        ));
+    }
+    painter.circle_filled(center, 6.3 * s, col);
+    painter.circle_filled(center, 2.6 * s, hole);
+}
+
+fn draw_chevron(painter: &egui::Painter, c: Pos2, up: bool, col: Color32) {
+    let s = if up { -1.0 } else { 1.0 };
+    painter.add(egui::Shape::line(
+        vec![
+            c + vec2(-3.4, -1.6 * s),
+            c + vec2(0.0, 2.0 * s),
+            c + vec2(3.4, -1.6 * s),
+        ],
+        Stroke::new(1.6_f32, col),
+    ));
+}
+
+/// Outline of a stadium (rounded bar), as a closed point loop.
+fn stadium(c: Pos2, w: f32, h: f32) -> Vec<Pos2> {
+    let r = h / 2.0;
+    let d = w / 2.0 - r;
+    let n = 8;
+    let mut pts = Vec::with_capacity((n + 1) * 2);
+    for i in 0..=n {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / n as f32;
+        pts.push(pos2(c.x + d + r * a.cos(), c.y + r * a.sin()));
+    }
+    for i in 0..=n {
+        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / n as f32;
+        pts.push(pos2(c.x - d + r * a.cos(), c.y + r * a.sin()));
+    }
+    pts
+}
+
+/// Text that ends in an ellipsis when it is wider than `max_w`.
+fn truncated(
+    ui: &egui::Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::text::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font(size), color, f32::INFINITY);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    ui.painter().layout_job(job)
+}
+
+/// Text centred on `(cx, cy)`.
+fn text_centered(
+    painter: &egui::Painter,
+    galley: std::sync::Arc<egui::text::Galley>,
+    cx: f32,
+    cy: f32,
+) {
+    let s = galley.size();
+    painter.galley(
+        pos2(cx - s.x * 0.5, cy - s.y * 0.5),
+        galley,
+        Color32::PLACEHOLDER,
     );
 }
 
-/// Sort weight for the task list: live work first, finished work last.
-fn status_rank(status: &TaskStatus) -> u8 {
-    match status {
-        TaskStatus::Active => 0,
-        TaskStatus::Paused => 1,
-        TaskStatus::Pending => 2,
-        TaskStatus::Error => 3,
-        TaskStatus::Complete => 4,
-        TaskStatus::Canceled => 5,
-    }
+/// Text centred vertically on `cy`, its left (or right) edge at `x`.
+fn text_at(
+    painter: &egui::Painter,
+    galley: std::sync::Arc<egui::text::Galley>,
+    x: f32,
+    cy: f32,
+    right_aligned: bool,
+) {
+    let w = galley.size().x;
+    let px = if right_aligned { x - w } else { x };
+    painter.galley(
+        pos2(px, cy - galley.size().y * 0.5),
+        galley,
+        Color32::PLACEHOLDER,
+    );
 }
 
-fn status_color(status: &TaskStatus, p: &Palette) -> Color32 {
-    match status {
-        TaskStatus::Active => p.accent,
-        TaskStatus::Complete => p.green,
-        TaskStatus::Error => p.red,
-        TaskStatus::Paused => p.orange,
-        TaskStatus::Pending | TaskStatus::Canceled => p.secondary,
-    }
-}
-
-fn status_text(status: &TaskStatus, cjk: bool) -> &'static str {
-    match (status, cjk) {
-        (TaskStatus::Pending, true) => "等待中",
-        (TaskStatus::Pending, false) => "Waiting",
-        (TaskStatus::Active, true) => "下载中",
-        (TaskStatus::Active, false) => "Downloading",
-        (TaskStatus::Paused, true) => "已暂停",
-        (TaskStatus::Paused, false) => "Paused",
-        (TaskStatus::Complete, true) => "已完成",
-        (TaskStatus::Complete, false) => "Done",
-        (TaskStatus::Error, true) => "失败",
-        (TaskStatus::Error, false) => "Failed",
-        (TaskStatus::Canceled, true) => "已取消",
-        (TaskStatus::Canceled, false) => "Cancelled",
-    }
-}
+// ------------------------------------------------------------------- update
 
 impl eframe::App for DownloadGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1362,37 +3054,19 @@ impl eframe::App for DownloadGui {
         ctx.request_repaint_after(Duration::from_millis(400));
 
         #[cfg(debug_assertions)]
-        if let Some((path, frame)) = self.snapshot.clone() {
-            self.snapshot = Some((path.clone(), frame + 1));
-            // Let layout settle for a few frames (fonts, first data poll) before
-            // asking the renderer for the framebuffer.
-            if frame == 4 {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-            }
-            let shot = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                    _ => None,
-                })
-            });
-            if let Some(img) = shot {
-                let mut raw = Vec::with_capacity(8 + img.pixels.len() * 4);
-                raw.extend_from_slice(&(img.size[0] as u32).to_le_bytes());
-                raw.extend_from_slice(&(img.size[1] as u32).to_le_bytes());
-                for px in &img.pixels {
-                    raw.extend_from_slice(&px.to_array());
-                }
-                let _ = std::fs::write(&path, raw);
-                std::process::exit(0);
-            }
-            ctx.request_repaint();
-        }
+        self.snapshot_step(ctx);
 
         let cjk = self.cjk;
         // Cloned, not borrowed: the closures below mutate `self`, and holding a
-        // reference into it across them does not compile. Every field is Copy.
+        // reference into it across them does not compile.
         let p = self.p.clone();
         let busy = self.is_busy();
+        // Files held over the window: the table and the drop hint light up.
+        let files_hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let modal_open = self.add_draft.is_some()
+            || self.settings_draft.is_some()
+            || self.pending_remove.is_some()
+            || self.batch_picker.is_some();
 
         // Dropped links land in the composer as extra lines. egui surfaces the
         // drop once as an event; reading it every frame would duplicate it.
@@ -1419,562 +3093,856 @@ impl eframe::App for DownloadGui {
             self.url_input.push_str(line);
             self.url_input.push('\n');
         }
-
-        // ------------------------------------------------------- top toolbar
-        // Sort / filter / search borrow the FDM idea of controlling a dense
-        // list from one strip, but stay quiet: no borders, no coloured chips.
-        let toolbar = egui::TopBottomPanel::top("toolbar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.surface)
-                    .inner_margin(Margin::symmetric(24, 10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let sort_label = format!(
-                        "{} {}",
-                        l(cjk, "排序", "Sort"),
-                        match self.sort_mode {
-                            SortMode::Status => l(cjk, "状态", "status"),
-                            SortMode::Name => l(cjk, "名称", "name"),
-                            SortMode::Size => l(cjk, "大小", "size"),
+        // A multi-line paste aimed at the quick bar means "download all of
+        // these". A single-line field would glue them into one broken link, so
+        // the paste is taken out of the event queue and submitted directly.
+        let quick_focused = ctx.memory(|m| m.has_focus(egui::Id::new("quick-url")));
+        if quick_focused {
+            let mut batch: Option<String> = None;
+            ctx.input_mut(|i| {
+                for ev in &mut i.events {
+                    if let egui::Event::Paste(text) = ev {
+                        let lines: Vec<&str> = text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if lines.len() > 1 {
+                            batch = Some(std::mem::take(text));
                         }
-                    );
-                    let mut sort = self.sort_mode;
-                    ui.menu_button(
-                        RichText::new(sort_label).size(12.0).color(p.secondary),
-                        |ui| {
-                            for (mode, label) in [
-                                (SortMode::Status, l(cjk, "状态优先", "Status first")),
-                                (SortMode::Name, l(cjk, "按名称", "By name")),
-                                (SortMode::Size, l(cjk, "按大小", "By size")),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    sort = mode;
-                                    ui.close_menu();
-                                }
-                            }
-                        },
-                    );
-                    self.sort_mode = sort;
-
-                    ui.add_space(6.0);
-                    let filter_label = format!(
-                        "{} {}",
-                        l(cjk, "状态", "State"),
-                        match self.status_filter {
-                            StatusFilter::All => l(cjk, "全部", "all"),
-                            StatusFilter::Active => l(cjk, "进行中", "active"),
-                            StatusFilter::Finished => l(cjk, "已完成", "done"),
-                            StatusFilter::Failed => l(cjk, "失败", "failed"),
-                        }
-                    );
-                    let mut filter = self.status_filter;
-                    ui.menu_button(
-                        RichText::new(filter_label).size(12.0).color(p.secondary),
-                        |ui| {
-                            for (mode, label) in [
-                                (StatusFilter::All, l(cjk, "全部", "All")),
-                                (StatusFilter::Active, l(cjk, "进行中", "Active")),
-                                (StatusFilter::Finished, l(cjk, "已完成", "Done")),
-                                (StatusFilter::Failed, l(cjk, "失败", "Failed")),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    filter = mode;
-                                    ui.close_menu();
-                                }
-                            }
-                        },
-                    );
-                    self.status_filter = filter;
-
-                    ui.add_space(12.0);
-                    field(
-                        ui,
-                        &p,
-                        &mut self.search_input,
-                        180.0,
-                        l(cjk, "搜索任务", "Search tasks"),
-                        false,
-                    );
-
-                    ui.add_space(8.0);
-                    let t = ui
-                        .horizontal(|ui| {
-                            let r = chevron(ui, self.show_advanced, p.secondary);
-                            let lab = ui.add(
-                                egui::Label::new(
-                                    RichText::new(l(cjk, "高级", "Advanced"))
-                                        .size(12.0)
-                                        .color(p.secondary),
-                                )
-                                .sense(Sense::click()),
-                            );
-                            lab.rect.union(r)
-                        })
-                        .inner;
-                    let t = ui.interact(t, egui::Id::new("adv-toggle"), Sense::click());
-                    if t.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if t.clicked() {
-                        self.show_advanced = !self.show_advanced;
-                    }
-                });
+                }
             });
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Middle,
-            egui::Id::new("toolbar-hair"),
-        ))
-        .hline(
-            toolbar.response.rect.x_range(),
-            toolbar.response.rect.bottom() - 0.5,
-            Stroke::new(1.0_f32, p.separator),
-        );
-
-        if self.show_advanced {
-            let adv = egui::TopBottomPanel::top("advanced")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(p.surface)
-                        .inner_margin(Margin::symmetric(24, 12)),
-                )
-                .show(ctx, |ui| {
-                    egui::Grid::new("adv")
-                        .num_columns(2)
-                        .spacing(Vec2::new(16.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(l(cjk, "输出路径", "Save as")).size(12.0).color(p.secondary));
-                            field(
-                                ui,
-                                &p,
-                                &mut self.output_input,
-                                ui.available_width() - 20.0,
-                                l(cjk, "留空则按链接自动命名", "auto from the URL"),
-                                false,
-                            );
-                            ui.end_row();
-                            ui.label(RichText::new(l(cjk, "连接数", "Connections")).size(12.0).color(p.secondary));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().slider_width = 200.0;
-                                ui.add(egui::Slider::new(&mut self.connections, 1..=64));
-                            });
-                            ui.end_row();
-                            ui.label(RichText::new(l(cjk, "限速", "Rate limit")).size(12.0).color(p.secondary));
-                            ui.horizontal(|ui| {
-                                field(ui, &p, &mut self.speed_input, 46.0, "0", false);
-                                ui.label(
-                                    RichText::new(l(cjk, "留空或 0 = 不限速，如 5M", "empty or 0 = unlimited, e.g. 5M"))
-                                        .size(11.5)
-                                        .color(p.tertiary),
-                                );
-                            });
-                            ui.end_row();
-                            ui.label(RichText::new("Token").size(12.0).color(p.secondary));
-                            field(
-                                ui,
-                                &p,
-                                &mut self.token_input,
-                                ui.available_width() - 20.0,
-                                l(cjk, "可选：私有仓库", "optional: private repos"),
-                                true,
-                            );
-                            ui.end_row();
-                        });
-                });
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new("adv-hair"),
-            ))
-            .hline(
-                adv.response.rect.x_range(),
-                adv.response.rect.bottom() - 0.5,
-                Stroke::new(1.0_f32, p.separator),
-            );
+            if let Some(text) = batch {
+                if !self.url_input.trim().is_empty() {
+                    self.url_input.push('\n');
+                }
+                self.url_input.push_str(&text);
+                let draft = self.new_add_draft(false);
+                self.add_downloads(draft);
+            }
         }
 
-        // ------------------------------------------------------- status bar
-        // Always present: aggregate throughput is the one number worth seeing
-        // even when no row is selected, just like the bottom strip in FDM.
-        let active_now = self
-            .tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Active)
-            .count();
+        // ----------------------------------------------------------- sidebar
+        // Brand, live throughput, the four status filters, and at the bottom
+        // the speed switch and Settings. Nothing here is the primary action:
+        // the one filled button in the window stays in the composer.
+        let counts = [
+            self.tasks.len(),
+            self.tasks
+                .iter()
+                .filter(|t| StatusFilter::Active.matches(t))
+                .count(),
+            self.tasks
+                .iter()
+                .filter(|t| StatusFilter::Finished.matches(t))
+                .count(),
+            self.tasks
+                .iter()
+                .filter(|t| StatusFilter::Failed.matches(t))
+                .count(),
+        ];
+        let active_now = counts[StatusFilter::Active as usize];
         let total_bps = self.aggregate_speed();
-        let statusbar = egui::TopBottomPanel::bottom("statusbar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.surface)
-                    .inner_margin(Margin::symmetric(24, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    stat(
-                        ui,
-                        &format!("↓ {}/s", human_size(total_bps)),
-                        if total_bps > 0 { p.green } else { p.tertiary },
-                    );
-                    ui.add_space(10.0);
-                    stat(
-                        ui,
-                        &format!(
-                            "{} {}",
-                            active_now,
-                            l(cjk, "个进行中", "active")
-                        ),
-                        p.secondary,
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let sel = self.selected_task().cloned();
-                        let Some(t) = sel else { return };
-                        let st = t.status.clone();
-                        if matches!(st, TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending) {
-                            if action_button(ui, &p, l(cjk, "取消", "Cancel"), 26.0, ButtonStyle::Quiet, true).clicked() {
-                                self.action_on_selected("cancel");
-                            }
-                        }
-                        if st == TaskStatus::Active {
-                            if action_button(ui, &p, l(cjk, "暂停", "Pause"), 26.0, ButtonStyle::Quiet, true).clicked() {
-                                self.action_on_selected("pause");
-                            }
-                        }
-                        if matches!(
-                            st,
-                            TaskStatus::Paused | TaskStatus::Pending | TaskStatus::Error | TaskStatus::Canceled
-                        ) && action_button(ui, &p, l(cjk, "继续", "Resume"), 26.0, ButtonStyle::Quiet, true).clicked()
-                        {
-                            self.action_on_selected("start");
-                        }
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(file_name(&t.path)).size(11.5).color(p.secondary));
-                    });
-                });
-            });
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Middle,
-            egui::Id::new("status-hair"),
-        ))
-        .hline(
-            statusbar.response.rect.x_range(),
-            statusbar.response.rect.top() + 0.5,
-            Stroke::new(1.0_f32, p.separator),
-        );
-
-        // -------------------------------------------------------- composer
-        // Wide link box with both controls floating INSIDE it: settings at the
-        // top-right, add at the bottom-right. The text area reserves their
-        // column, so a long URL can never run underneath either button.
-        let url_count = self
-            .url_input
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
-        let composer = egui::TopBottomPanel::bottom("composer")
+        let sidebar = egui::SidePanel::left("sidebar")
+            .exact_width(SIDEBAR_W)
+            .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(p.bg)
-                    .inner_margin(Margin::symmetric(24, 10)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                let rect = egui::Rect::from_min_size(
-                    ui.available_rect_before_wrap().min,
-                    Vec2::new(ui.available_width(), 92.0),
+                ui.add_space(20.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                // A cloned painter: the brand block keeps painting while the
+                // cursor below it advances.
+                let painter = ui.painter().clone();
+                let mark = Rect::from_min_size(rect.min, vec2(32.0, 32.0));
+                painter.image(
+                    self.icon_tex.id(),
+                    mark,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
                 );
-                let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(12), p.surface);
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(12),
-                    Stroke::new(1.0_f32, p.separator),
-                    egui::StrokeKind::Inside,
+                let g = painter.layout_no_wrap("Hauler".to_owned(), font_semi(17.0), p.text);
+                painter.galley(
+                    pos2(rect.left() + 42.0, rect.center().y - g.size().y * 0.5),
+                    g,
+                    p.text,
                 );
-                let inner = rect.shrink(12.0);
-                let mut add_clicked = false;
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.horizontal(|ui| {
-                        let reserve = 104.0_f32;
-                        let text_w = (ui.available_width() - reserve).max(140.0);
-                        let resp = ui.add_sized(
-                            Vec2::new(text_w, 68.0),
-                            egui::TextEdit::multiline(&mut self.url_input)
-                                .frame(false)
-                                .hint_text(
-                                    RichText::new(l(
-                                        cjk,
-                                        "每行一个链接，可批量粘贴或拖入；⌘/Ctrl + 回车添加",
-                                        "One link per line, paste or drop many; Cmd/Ctrl+Enter to add",
-                                    ))
-                                    .color(p.tertiary),
-                                ),
-                        );
-                        ui.vertical(|ui| {
-                            ui.set_width(reserve - 8.0);
-                            ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
-                                if gear_button(ui, &p, 24.0)
-                                    .on_hover_text(l(cjk, "设置", "Settings"))
-                                    .clicked()
-                                {
-                                    self.settings_draft = Some(self.settings.clone());
-                                    self.settings_error = None;
-                                }
-                            });
-                            ui.add_space(12.0);
-                            ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
-                                let label = if busy {
-                                    l(cjk, "准备中…", "Starting…").to_string()
-                                } else if url_count > 1 {
-                                    format!("{} {}", l(cjk, "添加", "Add"), url_count)
-                                } else {
-                                    l(cjk, "添加", "Add").to_string()
-                                };
-                                add_clicked = action_button(
-                                    ui,
-                                    &p,
-                                    &label,
-                                    30.0,
-                                    ButtonStyle::Primary,
-                                    !busy,
-                                )
-                                .clicked();
-                            });
-                        });
-                        let enter = ui.input(|i| {
-                            i.key_pressed(egui::Key::Enter)
-                                && (i.modifiers.command || i.modifiers.ctrl)
-                        }) && !busy;
-                        let _ = resp;
-                        if add_clicked || enter {
-                            self.add_downloads();
-                        }
-                    });
+                let g = painter.layout_no_wrap(
+                    format!("v{}", env!("CARGO_PKG_VERSION")),
+                    font(11.5),
+                    p.tertiary,
+                );
+                painter.galley(
+                    pos2(
+                        rect.right() - g.size().x,
+                        rect.center().y - g.size().y * 0.5,
+                    ),
+                    g,
+                    p.tertiary,
+                );
+
+                // Live throughput, the one number the window exists to show.
+                // Placed by hand: the three lines are one figure, not three
+                // widgets, and their rhythm is tighter than item spacing.
+                ui.add_space(28.0);
+                let x0 = rect.left() + 2.0;
+                let moving = total_bps > 0;
+                let mut y = ui.cursor().top();
+                let g = painter.layout_no_wrap(
+                    l(cjk, "当前速度", "CURRENT SPEED").to_owned(),
+                    font(11.0),
+                    p.tertiary,
+                );
+                painter.galley(pos2(x0, y), g, p.tertiary);
+                y += 20.0;
+                let rate = if moving {
+                    human_size(total_bps)
+                } else {
+                    l(cjk, "空闲", "Idle").to_owned()
+                };
+                let g = painter.layout_no_wrap(
+                    rate,
+                    font_semi(24.0),
+                    if moving { p.text } else { p.tertiary },
+                );
+                let rw = g.size().x;
+                let rh = g.size().y;
+                painter.galley(pos2(x0, y), g, p.text);
+                if moving {
+                    let g = painter.layout_no_wrap("/s".to_owned(), font(13.0), p.secondary);
+                    painter.galley(
+                        pos2(x0 + rw + 2.0, y + rh - g.size().y - 3.0),
+                        g,
+                        p.secondary,
+                    );
+                }
+                y += rh + 8.0;
+                let g = painter.layout_no_wrap(
+                    if cjk {
+                        format!("{} 个进行中 · 共 {} 个任务", active_now, counts[0])
+                    } else {
+                        format!("{} active · {} tasks", active_now, counts[0])
+                    },
+                    font(12.0),
+                    p.secondary,
+                );
+                let gh = g.size().y;
+                painter.galley(pos2(x0, y), g, p.secondary);
+                ui.add_space(y + gh - ui.cursor().top());
+
+                ui.add_space(22.0);
+                for (f, icon, label) in [
+                    (StatusFilter::All, Icon::List, l(cjk, "全部", "All")),
+                    (
+                        StatusFilter::Active,
+                        Icon::Download,
+                        l(cjk, "进行中", "Active"),
+                    ),
+                    (
+                        StatusFilter::Finished,
+                        Icon::Check,
+                        l(cjk, "已完成", "Finished"),
+                    ),
+                    (StatusFilter::Failed, Icon::X, l(cjk, "失败", "Failed")),
+                ] {
+                    if sidebar_item(
+                        ui,
+                        &p,
+                        icon,
+                        label,
+                        counts[f as usize],
+                        self.status_filter == f,
+                    ) {
+                        self.status_filter = f;
+                    }
+                    ui.add_space(2.0);
+                }
+
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    if sidebar_item(ui, &p, Icon::Gear, l(cjk, "设置", "Settings"), 0, false) {
+                        self.settings_draft = Some(self.settings.clone());
+                        self.settings_error = None;
+                    }
+                    ui.add_space(12.0);
+                    let w = ui.available_width();
+                    let mut profile = self.speed_profile;
+                    if let Some(pr) = speed_control(ui, &p, cjk, &self.settings, profile, w) {
+                        profile = pr;
+                    }
+                    if profile != self.speed_profile {
+                        self.speed_profile = profile;
+                        self.apply_speed_profile(profile);
+                    }
                 });
             });
-        let _ = composer;
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("side-hair"),
+        ))
+        .vline(
+            sidebar.response.rect.right() - 0.5,
+            sidebar.response.rect.top()..=sidebar.response.rect.bottom(),
+            Stroke::new(1.0_f32, p.separator),
+        );
 
-        // ------------------------------------------------------- task list
-        // A dense table borrows FDM's information density, not its chrome:
-        // one line per task, a hairline progress rule under the name, and all
-        // secondary facts in fixed columns so nothing shifts on hover.
+        // -------------------------------------------------------------- main
+        // Composer, list header, then the task card. The composer holds the
+        // only filled controls in the window.
+        let visible = self.visible_tasks();
+        let sel = self.selected_tasks();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(p.bg))
+            .frame(egui::Frame::NONE.fill(p.bg).inner_margin(Margin {
+                left: EDGE,
+                right: EDGE,
+                top: 20,
+                bottom: 0,
+            }))
             .show(ctx, |ui| {
-                if self.tasks.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(80.0);
-                        ui.label(
-                            RichText::new(l(cjk, "还没有下载任务", "No downloads yet"))
-                                .size(15.0)
-                                .color(p.secondary),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(l(
+                hrow(ui, 40.0, Layout::left_to_right(Align::Center), |ui| {
+                    let has_url = !self.url_input.trim().is_empty();
+                    if button(
+                        ui,
+                        &p,
+                        Some(Icon::Plus),
+                        l(cjk, "添加", "Add"),
+                        Btn::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.add_draft = Some(self.new_add_draft(true));
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("add-url")));
+                    }
+                    ui.add_space(10.0);
+                    let url_w = ui.available_width() - 10.0 - 10.0 - 104.0;
+                    let resp = composer_field(
+                        ui,
+                        &p,
+                        &mut self.url_input,
+                        url_w,
+                        l(
+                            cjk,
+                            "粘贴链接或拖入文件，回车开始下载",
+                            "Paste a link or drop a file · Enter to download",
+                        ),
+                        Some(egui::Id::new("quick-url")),
+                        Some(Icon::Link),
+                    );
+                    ui.add_space(10.0);
+                    let go = button_sized(
+                        ui,
+                        &p,
+                        Some(Icon::Download),
+                        l(cjk, "下载", "Download"),
+                        Btn::Primary,
+                        !busy && has_url,
+                        Some(104.0),
+                    )
+                    .clicked();
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && resp.has_focus()
+                        && !busy
+                        && has_url;
+                    if go || enter {
+                        let draft = self.new_add_draft(false);
+                        self.add_downloads(draft);
+                    }
+                });
+
+                // ---- list header: select-all, the current filter, bulk actions
+                ui.add_space(16.0);
+                let head = row_rect(ui, 32.0);
+                let mut toggle_all: Option<bool> = None;
+                in_rect(ui, head, Layout::left_to_right(Align::Center), |ui| {
+                    // Lines up with the row boxes, which sit 4 px inside the card.
+                    ui.add_space(4.0);
+                    let all = !visible.is_empty()
+                        && visible.iter().all(|t| self.selected.contains(&t.task_id));
+                    let some = visible.iter().any(|t| self.selected.contains(&t.task_id));
+                    if check_box(ui, &p, all, some && !all)
+                        .on_hover_text(l(cjk, "全选当前列表", "Select all in this list"))
+                        .clicked()
+                    {
+                        toggle_all = Some(!all);
+                    }
+                    ui.add_space(12.0);
+                    let title = match self.status_filter {
+                        StatusFilter::All => l(cjk, "全部任务", "All tasks"),
+                        StatusFilter::Active => l(cjk, "进行中", "Active"),
+                        StatusFilter::Finished => l(cjk, "已完成", "Finished"),
+                        StatusFilter::Failed => l(cjk, "失败", "Failed"),
+                    };
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap(title.to_owned(), font_semi(15.0), p.text);
+                    let (r, _) = ui.allocate_exact_size(vec2(g.size().x, 20.0), Sense::hover());
+                    text_at(ui.painter(), g, r.left(), r.center().y, false);
+                    ui.add_space(8.0);
+                    let g = ui.painter().layout_no_wrap(
+                        visible.len().to_string(),
+                        font(12.5),
+                        p.tertiary,
+                    );
+                    let (r, _) = ui.allocate_exact_size(vec2(g.size().x, 20.0), Sense::hover());
+                    text_at(ui.painter(), g, r.left(), r.center().y, false);
+                });
+                in_rect(ui, head, Layout::right_to_left(Align::Center), |ui| {
+                    if sel.is_empty() {
+                        let any_done = self.tasks.iter().any(|t| t.status.is_terminal());
+                        if any_done
+                            && button(
+                                ui,
+                                &p,
+                                Some(Icon::Trash),
+                                l(cjk, "清除记录", "Clear records"),
+                                Btn::Ghost,
+                                true,
+                            )
+                            .on_hover_text(l(
                                 cjk,
-                                "把链接粘到下面的框里，回车即可开始",
-                                "Paste a link below and press Enter",
+                                "删除已结束任务的记录（文件默认保留）",
+                                "Remove finished records (files kept by default)",
                             ))
-                            .size(12.0)
-                            .color(p.tertiary),
+                            .clicked()
+                        {
+                            self.open_batch_picker();
+                        }
+                        ui.add_space(4.0);
+                        let items: [(&str, Option<bool>); 4] = [
+                            (l(cjk, "全选当前列表", "Select all"), None),
+                            (l(cjk, "全不选", "Select none"), None),
+                            (l(cjk, "选中进行中", "Select active"), None),
+                            (l(cjk, "选中已结束", "Select finished"), None),
+                        ];
+                        if let Some(i) = dropdown(
+                            ui,
+                            &p,
+                            egui::Id::new("menu-select"),
+                            l(cjk, "选择", "Select"),
+                            &mut self.select_menu_open,
+                            &items,
+                        ) {
+                            match i {
+                                0 => {
+                                    for t in &visible {
+                                        self.selected.insert(t.task_id.clone());
+                                    }
+                                }
+                                1 => self.selected.clear(),
+                                2 => self.select_by_status(StatusFilter::Active),
+                                _ => self.select_by_status(StatusFilter::Finished),
+                            }
+                        }
+                    } else {
+                        let count = sel.len();
+                        let g = ui.painter().layout_no_wrap(
+                            if cjk {
+                                format!("已选 {} 项", count)
+                            } else {
+                                format!("{} selected", count)
+                            },
+                            font(12.5),
+                            p.accent,
                         );
+                        let (r, _) = ui.allocate_exact_size(vec2(g.size().x, 20.0), Sense::hover());
+                        text_at(ui.painter(), g, r.left(), r.center().y, false);
+                        ui.add_space(10.0);
+                        if button(
+                            ui,
+                            &p,
+                            Some(Icon::Trash),
+                            l(cjk, "删除", "Delete"),
+                            Btn::Danger,
+                            true,
+                        )
+                        .on_hover_text(l(
+                            cjk,
+                            "删除所选记录（文件默认保留）",
+                            "Remove selected records (files kept by default)",
+                        ))
+                        .clicked()
+                        {
+                            let ids: Vec<String> = sel.iter().map(|t| t.task_id.clone()).collect();
+                            self.request_remove(RemoveTarget::Many(ids));
+                        }
+                        if sel.iter().any(|t| {
+                            matches!(
+                                t.status,
+                                TaskStatus::Active | TaskStatus::Paused | TaskStatus::Pending
+                            )
+                        }) && button(
+                            ui,
+                            &p,
+                            Some(Icon::X),
+                            l(cjk, "取消", "Cancel"),
+                            Btn::Ghost,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.action_on_selected("cancel");
+                        }
+                        if sel.iter().any(|t| t.status == TaskStatus::Active)
+                            && button(
+                                ui,
+                                &p,
+                                Some(Icon::Pause),
+                                l(cjk, "暂停", "Pause"),
+                                Btn::Ghost,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            self.action_on_selected("pause");
+                        }
+                        if sel.iter().any(|t| {
+                            matches!(
+                                t.status,
+                                TaskStatus::Paused
+                                    | TaskStatus::Pending
+                                    | TaskStatus::Error
+                                    | TaskStatus::Canceled
+                            )
+                        }) && button(
+                            ui,
+                            &p,
+                            Some(Icon::Play),
+                            l(cjk, "继续", "Resume"),
+                            Btn::Ghost,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.action_on_selected("start");
+                        }
+                    }
+                });
+                if let Some(v) = toggle_all {
+                    for t in &visible {
+                        if v {
+                            self.selected.insert(t.task_id.clone());
+                        } else {
+                            self.selected.remove(&t.task_id);
+                        }
+                    }
+                }
+                // Ctrl+A selects all visible rows; Escape drops the selection.
+                let ctrl_a = ctx.input(|i| {
+                    i.key_pressed(egui::Key::A) && (i.modifiers.ctrl || i.modifiers.command)
+                });
+                if ctrl_a && !modal_open {
+                    for t in &visible {
+                        self.selected.insert(t.task_id.clone());
+                    }
+                }
+                if !modal_open
+                    && !self.select_menu_open
+                    && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    self.selected.clear();
+                }
+
+                // ---- the card
+                ui.add_space(10.0);
+                let avail = ui.available_rect_before_wrap();
+                let card =
+                    Rect::from_min_max(avail.min, pos2(avail.right(), avail.bottom() - 16.0));
+                let painter = ui.painter();
+                let hovering_files = files_hovering && !self.tasks.is_empty();
+                let fill = if hovering_files {
+                    alpha(p.accent, if p.dark { 22 } else { 12 })
+                } else {
+                    p.surface
+                };
+                // A soft shadow lifts the card off the window; there is no
+                // box shadow API on rects in this egui, so it is its own shape.
+                let soft = egui::Shadow {
+                    offset: [0, 3],
+                    blur: if hovering_files { 26 } else { 18 },
+                    spread: 0,
+                    color: Color32::from_black_alpha(if p.dark {
+                        if hovering_files {
+                            110
+                        } else {
+                            80
+                        }
+                    } else if hovering_files {
+                        36
+                    } else {
+                        22
+                    }),
+                };
+                painter.add(soft.as_shape(card, 14));
+                painter.rect_filled(card, 14, fill);
+                painter.rect_stroke(
+                    card,
+                    14,
+                    if hovering_files {
+                        Stroke::new(2.0_f32, p.accent)
+                    } else {
+                        Stroke::new(1.0_f32, p.separator)
+                    },
+                    egui::StrokeKind::Inside,
+                );
+                let g = geom(card);
+
+                if self.tasks.is_empty() {
+                    let r = drop_hint(ui, &p, cjk, card.shrink(18.0), files_hovering, true);
+                    if r.clicked() {
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("quick-url")));
+                    }
+                    return;
+                }
+
+                if visible.is_empty() {
+                    in_rect(ui, card, Layout::top_down(Align::Min), |ui| {
+                        ui.add_space((card.height() - 120.0).max(24.0) * 0.5);
+                        ui.vertical_centered(|ui| {
+                            draw_icon(
+                                ui.painter(),
+                                Icon::Search,
+                                ui.cursor().center() + vec2(0.0, 8.0),
+                                p.tertiary,
+                                fill,
+                            );
+                            ui.add_space(24.0);
+                            ui.label(
+                                RichText::new(if cjk {
+                                    format!("没有{}任务", self.status_filter.noun(true))
+                                } else {
+                                    format!("No {} tasks", self.status_filter.noun(false))
+                                })
+                                .size(13.0)
+                                .color(p.secondary),
+                            );
+                            ui.add_space(6.0);
+                            if button(
+                                ui,
+                                &p,
+                                None,
+                                l(cjk, "显示全部任务", "Show all tasks"),
+                                Btn::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.status_filter = StatusFilter::All;
+                            }
+                        });
                     });
                     return;
                 }
 
-                let visible = self.visible_tasks();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(14.0);
-                        let finished = self
-                            .tasks
-                            .iter()
-                            .filter(|t| t.status.is_terminal())
-                            .count();
-                        let mut open_picker = false;
-                        ui.horizontal(|ui| {
-                            ui.add_space(24.0);
-                            let w = ui.available_width() - 24.0;
-                            ui.vertical(|ui| {
-                                ui.set_width(w);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(l(cjk, "任务", "TASKS"))
-                                            .size(11.0)
-                                            .color(p.tertiary)
-                                            .family(FontFamily::Name(CJK_UI.into())),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if finished > 0
-                                            && action_button(
-                                                ui,
-                                                &p,
-                                                l(cjk, "清除记录", "Clear records"),
-                                                26.0,
-                                                ButtonStyle::Quiet,
-                                                true,
-                                            )
-                                            .on_hover_text(l(
-                                                cjk,
-                                                "勾选要删除的记录；文件默认保留，可再确认一并删除",
-                                                "Pick which records to remove; files are kept unless you confirm otherwise",
-                                            ))
-                                            .clicked()
-                                        {
-                                            open_picker = true;
-                                        }
-                                    });
-                                });
-                            });
-                        });
-                        if open_picker {
-                            self.batch_picker = Some(
-                                self.tasks
-                                    .iter()
-                                    .filter(|t| t.status.is_terminal())
-                                    .map(|t| {
-                                        let label = format!(
-                                            "{}  ·  {}",
-                                            file_name(&t.path),
-                                            status_text(&t.status, cjk)
-                                        );
-                                        (t.task_id.clone(), true, label)
-                                    })
-                                    .collect(),
-                            );
-                        }
-                        ui.add_space(6.0);
+                // ---- column titles, glued to the top of the card
+                let head_rect =
+                    Rect::from_min_max(card.min, pos2(card.right(), card.top() + HEAD_H));
+                let hp = ui.painter();
+                for (text, x, right) in [
+                    (l(cjk, "名称", "NAME"), g.name_x0, false),
+                    (l(cjk, "状态", "STATUS"), g.state_x0 + 10.0, false),
+                    (l(cjk, "速度", "SPEED"), g.speed_x1, true),
+                    (l(cjk, "剩余", "REMAINING"), g.eta_x1, true),
+                ] {
+                    text_at(
+                        hp,
+                        truncated(ui, text, 11.0, p.tertiary, 200.0),
+                        x,
+                        head_rect.center().y,
+                        right,
+                    );
+                }
+                hp.hline(
+                    card.left() + 14.0..=card.right() - 14.0,
+                    head_rect.bottom() - 0.5,
+                    Stroke::new(1.0_f32, p.separator),
+                );
 
-                        if visible.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(40.0);
-                                ui.label(
-                                    RichText::new(l(cjk, "没有匹配的任务", "No matching tasks"))
-                                        .size(13.0)
-                                        .color(p.tertiary),
+                // ---- rows
+                let list = Rect::from_min_max(pos2(card.left(), card.top() + HEAD_H), card.max);
+                in_rect(ui, list, Layout::top_down(Align::Min), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("task-list")
+                        .auto_shrink([false, false])
+                        .show_viewport(ui, |ui, vp| {
+                            ui.set_width(vp.width());
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let mut clicked: Option<(usize, String, bool, bool)> = None;
+                            let mut toggled: Option<String> = None;
+                            let mut remove: Option<String> = None;
+                            let mut reveal: Option<String> = None;
+                            let mut copy: Option<String> = None;
+                            let mut toggle: Option<(String, &'static str)> = None;
+                            for (idx, t) in visible.iter().enumerate() {
+                                let is_selected = self.selected.contains(&t.task_id);
+                                let out = draw_row(
+                                    ui,
+                                    &p,
+                                    cjk,
+                                    t,
+                                    self.speed_memo.get(&t.task_id),
+                                    vp.width(),
+                                    &g,
+                                    is_selected,
+                                    fill,
                                 );
-                            });
-                            return;
-                        }
-
-                        let mut new_hover: Option<String> = None;
-                        let mut clicked: Option<String> = None;
-                        let mut remove: Option<String> = None;
-                        let mut reveal: Option<String> = None;
-                        for t in &visible {
-                            let selected = self.selected.as_deref() == Some(t.task_id.as_str());
-                            let hovered = self.hover_row.as_deref() == Some(t.task_id.as_str());
-                            let fill = if selected {
-                                p.accent.gamma_multiply(0.10)
-                            } else if hovered {
-                                p.surface.gamma_multiply(0.97)
-                            } else {
-                                p.surface
-                            };
-                            let mut row_rect = egui::Rect::NOTHING;
-                            let mut row_reveal = false;
-                            let mut row_remove = false;
-                            ui.horizontal(|ui| {
-                                ui.add_space(24.0);
-                                let width = ui.available_width() - 24.0;
-                                ui.vertical(|ui| {
-                                    ui.set_width(width);
-                                    let frame = egui::Frame::NONE
-                                        .fill(fill)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(12, 8))
-                                        .show(ui, |ui| {
-                                            ui.set_width(width - 24.0);
-                                            (row_reveal, row_remove) = task_row(
-                                                ui,
-                                                t,
-                                                &p,
-                                                cjk,
-                                                self.speed_memo.get(&t.task_id),
-                                                hovered,
-                                            );
-                                        });
-                                    row_rect = frame.response.rect;
-                                });
-                            });
-                            let id = ui.make_persistent_id(("task", &t.task_id));
-                            let resp = ui.interact(row_rect, id, Sense::click());
-                            if resp.hovered() {
-                                new_hover = Some(t.task_id.clone());
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                #[cfg(debug_assertions)]
-                                let tooltips_off = self.snapshot.is_some();
-                                #[cfg(not(debug_assertions))]
-                                let tooltips_off = false;
-                                if !tooltips_off {
-                                    let (tid, tpath) = (t.task_id.clone(), t.path.clone());
-                                    resp.clone().on_hover_ui(|ui| {
-                                        ui.label(RichText::new(tid).size(11.5).monospace());
-                                        ui.label(RichText::new(tpath).size(11.5).color(p.secondary));
+                                if out.clicked {
+                                    let mods = ui.input(|i| {
+                                        (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command)
                                     });
+                                    clicked = Some((idx, t.task_id.clone(), mods.0, mods.1));
+                                }
+                                if out.toggled {
+                                    toggled = Some(t.task_id.clone());
+                                }
+                                if out.acts.remove {
+                                    remove = Some(t.task_id.clone());
+                                }
+                                if out.acts.reveal || out.double_clicked {
+                                    reveal = Some(t.path.clone());
+                                }
+                                if out.acts.copy {
+                                    copy = Some(t.url.clone());
+                                }
+                                if out.acts.toggle {
+                                    let action = if t.status == TaskStatus::Active {
+                                        "pause"
+                                    } else {
+                                        "start"
+                                    };
+                                    toggle = Some((t.task_id.clone(), action));
                                 }
                             }
-                            if resp.clicked() {
-                                clicked = Some(t.task_id.clone());
+                            // Room left under the last row: a quiet reminder that
+                            // the window is a drop target, instead of a void.
+                            let top = ui.cursor().top();
+                            if vp.bottom() - top > 150.0 {
+                                let r = drop_hint(
+                                    ui,
+                                    &p,
+                                    cjk,
+                                    Rect::from_min_max(
+                                        pos2(vp.left() + 20.0, top + 10.0),
+                                        pos2(vp.right() - 20.0, vp.bottom() - 12.0),
+                                    ),
+                                    files_hovering,
+                                    false,
+                                );
+                                if r.clicked() {
+                                    ctx.memory_mut(|m| m.request_focus(egui::Id::new("quick-url")));
+                                }
+                            } else {
+                                ui.add_space((vp.bottom() - top - 12.0).max(0.0));
                             }
-                            if row_remove {
-                                remove = Some(t.task_id.clone());
+                            self.handle_row_events(clicked, toggled, &visible);
+                            if let Some(id) = remove {
+                                self.request_remove(RemoveTarget::One(id));
                             }
-                            if row_reveal {
-                                reveal = Some(t.path.clone());
+                            if let Some(path) = reveal {
+                                reveal_in_file_manager(&path);
                             }
-                            ui.add_space(2.0);
-                        }
+                            if let Some(url) = copy {
+                                ctx.copy_text(url);
+                                self.set_status(l(cjk, "链接已复制", "Link copied"));
+                            }
+                            if let Some((id, action)) = toggle {
+                                self.act_on(&id, action);
+                            }
+                        });
+                });
+            });
 
-                        self.hover_row = new_hover;
-                        if let Some(id) = clicked {
-                            self.selected = Some(id);
-                        }
-                        if let Some(id) = remove {
-                            self.pending_remove = Some(RemoveDialog::Choose {
-                                target: RemoveTarget::One(id),
-                            });
-                        }
-                        if let Some(path) = reveal {
-                            reveal_in_file_manager(&path);
-                        }
-                        ui.add_space(8.0);
+        // -------------------------------------------------------- status bar
+        // Left: the last thing that happened. Right: the standing hint that
+        // the whole window is a drop target.
+        egui::TopBottomPanel::bottom("statusbar")
+            .frame(egui::Frame::NONE.fill(p.bg).inner_margin(Margin {
+                left: EDGE,
+                right: EDGE,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                hrow(ui, 36.0, Layout::left_to_right(Align::Center), |ui| {
+                    let msg = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+                    if !msg.is_empty() {
+                        ui.label(RichText::new(msg).size(12.0).color(p.secondary));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(l(
+                                cjk,
+                                "拖放链接或文件到窗口即可添加下载",
+                                "Drop links or files anywhere in this window",
+                            ))
+                            .size(11.5)
+                            .color(if files_hovering {
+                                p.accent
+                            } else {
+                                p.tertiary
+                            }),
+                        );
                     });
+                });
             });
 
         self.draw_remove_dialog(ctx);
         self.draw_batch_dialog(ctx);
+        self.draw_add_dialog(ctx);
         self.draw_settings(ctx);
     }
 }
 
-/// Last throughput sample seen for a task, held briefly across stalls.
-///
-/// The engine samples bytes once per second. When a peer stalls for a slice of
-/// that window the delta is exactly zero, so `speed_bps` legitimately reports 0
-/// — and simply dropping the string made the metrics line blink once a second
-/// and the card reflow under the cursor. Holding the previous value for a few
-/// seconds is honest (it is still the rate we last measured) and makes the row
-/// stop jumping; the TTL keeps a genuinely dead task from claiming a rate.
-struct StickySpeed {
-    bps: u64,
-    eta: Option<u64>,
-    at: std::time::Instant,
+impl DownloadGui {
+    fn select_by_status(&mut self, f: StatusFilter) {
+        for t in &self.tasks {
+            if f.matches(t) {
+                self.selected.insert(t.task_id.clone());
+            }
+        }
+    }
+
+    /// Selection semantics for one clicked row: plain click selects only it,
+    /// Ctrl/Cmd toggles it, Shift extends from the anchor. A checkbox click
+    /// toggles that row alone.
+    fn handle_row_events(
+        &mut self,
+        clicked: Option<(usize, String, bool, bool)>,
+        toggled: Option<String>,
+        visible: &[TaskResult],
+    ) {
+        if let Some(id) = toggled {
+            if !self.selected.remove(&id) {
+                self.selected.insert(id);
+            }
+            return;
+        }
+        let Some((idx, id, shift, ctrl)) = clicked else {
+            return;
+        };
+        if shift {
+            // Select the contiguous range from the anchor.
+            if let Some(a) = self.anchor {
+                let (lo, hi) = if a <= idx { (a, idx) } else { (idx, a) };
+                for t in visible.iter().take(hi + 1).skip(lo) {
+                    self.selected.insert(t.task_id.clone());
+                }
+            } else {
+                self.selected.insert(id.clone());
+            }
+        } else if ctrl {
+            if !self.selected.remove(&id) {
+                self.selected.insert(id.clone());
+            }
+            self.anchor = Some(idx);
+        } else {
+            self.selected.clear();
+            self.selected.insert(id.clone());
+            self.anchor = Some(idx);
+        }
+    }
 }
 
-/// One compact table row. Fixed columns keep every fact in the same place:
-/// name (with progress rule), size, status, speed, ETA, actions. Hovering only
-/// reveals controls inside the last column, so nothing else moves.
-fn task_row(
+// -------------------------------------------------------------------- table
+
+/// Column geometry for one card width. Every row and the title band read the
+/// same numbers, so the columns cannot drift apart.
+struct Geom {
+    name_x0: f32,
+    name_x1: f32,
+    state_x0: f32,
+    speed_x1: f32,
+    eta_x1: f32,
+    act_x0: f32,
+    act_x1: f32,
+}
+
+fn geom(card: Rect) -> Geom {
+    let act_x1 = card.right() - 14.0;
+    let act_x0 = act_x1 - COL_ACT;
+    let eta_x1 = act_x0 - COL_GAP;
+    let speed_x1 = eta_x1 - COL_ETA - COL_GAP;
+    // Columns run right to left, each taking its own width plus the gap.
+    let state_x0 = speed_x1 - COL_SPEED - COL_GAP - COL_STATE;
+    Geom {
+        name_x0: card.left() + CHECK_W + TILE + 14.0,
+        name_x1: state_x0 - COL_GAP,
+        state_x0,
+        speed_x1,
+        eta_x1,
+        act_x0,
+        act_x1,
+    }
+}
+
+struct RowOut {
+    acts: RowActs,
+    clicked: bool,
+    double_clicked: bool,
+    toggled: bool,
+}
+
+struct RowActs {
+    reveal: bool,
+    remove: bool,
+    copy: bool,
+    /// Pause / resume this one task from the row itself.
+    toggle: bool,
+}
+
+/// One row: a file-type tile, then the name over a details line and a thin
+/// progress bar; then status, speed, ETA and the action icons, each pinned to
+/// its column.
+#[allow(clippy::too_many_arguments)]
+fn draw_row(
     ui: &mut egui::Ui,
-    t: &TaskResult,
     p: &Palette,
     cjk: bool,
+    t: &TaskResult,
     sticky: Option<&StickySpeed>,
-    hovered: bool,
-) -> (bool, bool) {
-    let mut reveal = false;
-    let mut remove = false;
+    width: f32,
+    g: &Geom,
+    selected: bool,
+    card_fill: Color32,
+) -> RowOut {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+    let hovered = resp.hovered();
+    let fill = if selected {
+        alpha(p.accent, if p.dark { 44 } else { 24 })
+    } else if hovered {
+        p.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    // The highlight is inset so it clears the card's rounded corners.
+    let hl = Rect::from_min_max(
+        pos2(rect.left() + 6.0, rect.top() + 1.0),
+        pos2(rect.right() - 6.0, rect.bottom() - 1.0),
+    );
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(hl, 8, fill);
+    }
+    let bg = if fill == Color32::TRANSPARENT {
+        card_fill
+    } else {
+        fill
+    };
+    let top = rect.top();
+    // Selection box, in its own column, centred on the row.
+    let cb = Rect::from_min_max(
+        pos2(rect.left() + 4.0, rect.top()),
+        pos2(rect.left() + CHECK_W, rect.bottom()),
+    );
+    let toggled = in_rect(ui, cb, Layout::left_to_right(Align::Center), |ui| {
+        check_box(ui, p, selected, false)
+    })
+    .clicked();
+    let painter = ui.painter();
+
     let total = t.total_len.unwrap_or(0);
     let progress = if total > 0 {
         (t.downloaded as f32 / total as f32).clamp(0.0, 1.0)
@@ -1983,148 +3951,529 @@ fn task_row(
     };
     let done = t.status == TaskStatus::Complete;
 
-    let width = ui.available_width();
-    let fixed = 78.0 + 78.0 + 92.0 + 66.0 + 68.0 + 8.0 * 5.0;
-    let name_w = (width - fixed).max(140.0);
+    // ---- file-type tile
+    let tile = Rect::from_min_size(
+        pos2(rect.left() + CHECK_W, top + (ROW_H - TILE) * 0.5),
+        vec2(TILE, TILE),
+    );
+    file_tile(painter, p, tile, file_name(&t.path), done, bg);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.vertical(|ui| {
-            ui.set_width(name_w);
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot.center(), 3.5, status_color(&t.status, p));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(file_name(&t.path)).size(12.5).color(p.text),
-                    )
-                    .truncate(),
-                );
-            });
-            if !done {
-                ui.add_space(4.0);
-                let fill = if t.status == TaskStatus::Error {
-                    p.track
-                } else {
-                    p.accent
-                };
-                if total > 0 {
-                    progress_bar(ui, progress, fill, p);
-                } else if t.status == TaskStatus::Active {
-                    let now = ui.input(|i| i.time);
-                    indeterminate_bar(ui, fill, p, now);
-                } else {
-                    progress_bar(ui, 0.0, fill, p);
-                }
-            } else {
-                ui.add_space(9.0);
-            }
-        });
+    // ---- name, percent, details, progress
+    let pct = if total > 0 && !done {
+        Some(format!("{:.0}%", progress * 100.0))
+    } else {
+        None
+    };
+    let pct_w = if pct.is_some() { 44.0 } else { 0.0 };
+    let name = truncated(
+        ui,
+        file_name(&t.path),
+        13.5,
+        p.text,
+        (g.name_x1 - g.name_x0 - pct_w).max(40.0),
+    );
+    text_at(painter, name, g.name_x0, top + 21.0, false);
+    if let Some(pct) = pct {
+        let g_ = painter.layout_no_wrap(pct, font(12.5), p.secondary);
+        text_at(painter, g_, g.name_x1, top + 21.0, true);
+    }
+    text_at(
+        painter,
+        painter.layout_no_wrap(row_meta(t, cjk, total), font(11.5), p.secondary),
+        g.name_x0,
+        top + 39.0,
+        false,
+    );
 
-        let size = if total > 0 { total } else { t.downloaded };
-        let size_text = if total == 0 && t.downloaded == 0 {
-            l(cjk, "未知", "unknown").to_string()
-        } else {
-            human_size(size)
-        };
-        ui.add_sized(
-            Vec2::new(78.0, 18.0),
-            egui::Label::new(RichText::new(size_text).size(11.5).color(p.secondary)).truncate(),
+    let bar = Rect::from_min_max(pos2(g.name_x0, top + 51.0), pos2(g.name_x1, top + 55.0));
+    match t.status {
+        TaskStatus::Complete => {}
+        TaskStatus::Pending if total == 0 => {
+            painter.rect_filled(bar, 2, p.track);
+        }
+
+        TaskStatus::Error => progress_bar(painter, bar, progress, p.red, p),
+        TaskStatus::Paused => progress_bar(painter, bar, progress, p.orange, p),
+        TaskStatus::Canceled => progress_bar(painter, bar, progress, p.tertiary, p),
+        _ if total == 0 => {
+            indeterminate_bar(painter, bar, p.accent, p, ui.input(|i| i.time));
+        }
+        _ => progress_bar(painter, bar, progress, p.accent, p),
+    }
+
+    // ---- status pill
+    let cy = top + 28.0;
+    status_pill(
+        painter,
+        p,
+        Rect::from_min_size(pos2(g.state_x0, cy - 11.0), vec2(COL_STATE, 22.0)),
+        status_text(&t.status, cjk),
+        p.status_text(&t.status),
+    );
+    if t.status == TaskStatus::Error {
+        let r = Rect::from_min_max(
+            pos2(g.state_x0, rect.top()),
+            pos2(g.state_x0 + COL_STATE, rect.bottom()),
         );
-
-        let state = egui::Label::new(
-            RichText::new(status_text(&t.status, cjk))
-                .size(11.5)
-                .color(status_color(&t.status, p)),
-        )
-        .truncate();
-        let state = ui.add_sized(Vec2::new(78.0, 18.0), state);
-        if t.status == TaskStatus::Error {
-            state.on_hover_text(
+        ui.interact(r, ui.id().with(("state", &t.task_id)), Sense::hover())
+            .on_hover_text(
                 t.error
                     .clone()
                     .unwrap_or_else(|| l(cjk, "未知错误", "unknown error").to_string()),
             );
-        }
+    }
 
-        let bps = t
-            .speed_bps
-            .filter(|&b| b > 0)
-            .or_else(|| sticky.map(|s| s.bps))
-            .unwrap_or(0);
-        let speed = if t.status == TaskStatus::Active && bps > 0 {
-            format!("{}/s", human_size(bps))
+    // ---- speed / ETA: only an active task has either
+    let bps = t
+        .speed_bps
+        .filter(|&b| b > 0)
+        .or_else(|| sticky.map(|s| s.bps))
+        .unwrap_or(0);
+    let dash = || painter.layout_no_wrap("—".to_owned(), font(12.5), p.tertiary);
+    // A finished task has nothing left to say here: blank, not a dash, so the
+    // finished block of the list reads as settled.
+    if t.status == TaskStatus::Active {
+        if bps > 0 {
+            text_at(
+                painter,
+                painter.layout_no_wrap(format!("{}/s", human_size(bps)), font(12.5), p.text),
+                g.speed_x1,
+                cy,
+                true,
+            );
         } else {
-            "—".to_string()
-        };
-        ui.add_sized(
-            Vec2::new(92.0, 18.0),
-            egui::Label::new(RichText::new(speed).size(11.5).color(p.secondary)).truncate(),
-        );
-
+            text_at(painter, dash(), g.speed_x1, cy, true);
+        }
         let eta = t
             .eta_secs
             .filter(|&e| e > 0)
             .or_else(|| sticky.and_then(|s| s.eta));
-        let eta_text = if t.status == TaskStatus::Active {
-            eta.map(human_eta).unwrap_or_else(|| "—".to_string())
-        } else {
-            "—".to_string()
-        };
-        ui.add_sized(
-            Vec2::new(66.0, 18.0),
-            egui::Label::new(RichText::new(eta_text).size(11.5).color(p.secondary)).truncate(),
-        );
+        match eta {
+            Some(secs) => text_at(
+                painter,
+                painter.layout_no_wrap(human_eta(secs), font(12.5), p.secondary),
+                g.eta_x1,
+                cy,
+                true,
+            ),
+            None => text_at(painter, dash(), g.eta_x1, cy, true),
+        }
+    } else if !done {
+        text_at(painter, dash(), g.speed_x1, cy, true);
+        text_at(painter, dash(), g.eta_x1, cy, true);
+    }
 
-        ui.horizontal(|ui| {
-            ui.set_width(68.0);
-            if hover_delete(ui, p, hovered && t.status.is_terminal(), 20.0) {
-                remove = true;
-            }
-            if done
-                && action_button(ui, p, l(cjk, "打开", "Open"), 24.0, ButtonStyle::Quiet, true)
-                    .on_hover_text(l(
-                        cjk,
-                        "在文件夹中显示已下载的内容",
-                        "Show the downloaded content in Finder",
-                    ))
-                    .clicked()
-            {
-                reveal = true;
-            }
-        });
+    // ---- actions, right-aligned: pause / resume, copy link, show in folder,
+    // remove. Icons appear on hover or selection; their slots are always
+    // reserved so nothing shifts as the pointer moves.
+    let terminal = t.status.is_terminal();
+    let lit = hovered || selected;
+    let act = Rect::from_min_max(pos2(g.act_x0, rect.top()), pos2(g.act_x1, rect.bottom()));
+    let acts = in_rect(ui, act, Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut acts = RowActs {
+            reveal: false,
+            remove: false,
+            copy: false,
+            toggle: false,
+        };
+        let show_remove = terminal && lit;
+        let del = icon_button(ui, p, Icon::X, show_remove);
+        if show_remove {
+            del.clone()
+                .on_hover_text(l(cjk, "删除记录", "Remove record"));
+        }
+        acts.remove = del.clicked();
+        if done {
+            acts.reveal = icon_button(ui, p, Icon::Folder, lit)
+                .on_hover_text(l(cjk, "在文件夹中显示", "Show in folder"))
+                .clicked();
+        }
+        acts.copy = icon_button(ui, p, Icon::Copy, lit)
+            .on_hover_text(l(cjk, "复制下载链接", "Copy link"))
+            .clicked();
+        if !terminal {
+            let (icon, tip) = if t.status == TaskStatus::Active {
+                (Icon::Pause, l(cjk, "暂停", "Pause"))
+            } else {
+                (Icon::Play, l(cjk, "继续", "Resume"))
+            };
+            acts.toggle = icon_button(ui, p, icon, lit).on_hover_text(tip).clicked();
+        }
+        acts
     });
-    (reveal, remove)
+
+    // Row tooltip: reference material that never earns a column.
+    if hovered {
+        let (tid, tpath) = (t.task_id.clone(), t.path.clone());
+        resp.clone().on_hover_ui(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(tid).size(11.5).monospace().color(p.tertiary));
+            ui.label(RichText::new(tpath).size(11.5).color(p.secondary));
+        });
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    RowOut {
+        acts,
+        clicked: resp.clicked(),
+        double_clicked: resp.double_clicked() && done,
+        toggled,
+    }
 }
 
-/// Hand-drawn 5 px bar. `egui::ProgressBar` takes its trough colour from
-/// `visuals.extreme_bg_color`, which came out identical to the card and left a
-/// bare blue stub floating on white - it read as a stray dash, not as a bar.
-fn progress_bar(ui: &mut egui::Ui, frac: f32, fill: Color32, p: &Palette) {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
-    let r = CornerRadius::same(3);
-    ui.painter().rect_filled(rect, r, p.track);
+/// "host · size" under the name: where the file comes from and how big it is
+/// (for an unfinished task, how far it has got). Finished tasks show the
+/// checksum verdict when one was requested.
+fn row_meta(t: &TaskResult, cjk: bool, total: u64) -> String {
+    let size = if total > 0 && t.status == TaskStatus::Complete {
+        human_size(total)
+    } else if total > 0 {
+        format!("{} / {}", human_size(t.downloaded), human_size(total))
+    } else if t.downloaded > 0 {
+        format!(
+            "{}{}",
+            human_size(t.downloaded),
+            l(cjk, " · 大小未知", " · size unknown")
+        )
+    } else {
+        l(cjk, "大小未知", "size unknown").to_owned()
+    };
+    let mut parts = vec![host_of(&t.url), size];
+    if t.status == TaskStatus::Complete {
+        match t.sha256_verified {
+            Some(true) => parts.push(l(cjk, "校验通过", "checksum OK").to_owned()),
+            Some(false) => parts.push(l(cjk, "校验失败", "checksum FAILED").to_owned()),
+            None => {}
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Host of a URL without its scheme and "www."; a non-URL (a repo spec) is
+/// shown as written.
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    host.to_owned()
+}
+
+/// A status pill: tinted stadium, a dot and the state's own word.
+fn status_pill(painter: &egui::Painter, p: &Palette, rect: Rect, text: &str, col: Color32) {
+    painter.rect_filled(rect, 11, alpha(col, if p.dark { 24 } else { 26 }));
+    painter.circle_filled(pos2(rect.left() + 11.0, rect.center().y), 3.0, col);
+    let g = truncated_painter(painter, text, 11.5, col, rect.width() - 30.0);
+    text_at(painter, g, rect.left() + 19.0, rect.center().y, false);
+}
+
+/// Like `truncated`, but for callers holding only a painter.
+fn truncated_painter(
+    painter: &egui::Painter,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::text::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font(size), color, f32::INFINITY);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    painter.layout_job(job)
+}
+
+/// File-type tile: a rounded square tinted by the kind of file, with the
+/// extension in it. A finished file carries a green tick badge.
+fn file_tile(
+    painter: &egui::Painter,
+    p: &Palette,
+    rect: Rect,
+    name: &str,
+    done: bool,
+    ring: Color32,
+) {
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let ext: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect::<String>()
+        .to_lowercase();
+    let fg = tile_color(&ext);
+    let fg = if p.dark { fg.gamma_multiply(1.2) } else { fg };
+    painter.rect_filled(rect, 10, alpha(fg, if p.dark { 24 } else { 34 }));
+    let label = if ext.is_empty() {
+        "FILE".to_owned()
+    } else {
+        ext.to_uppercase()
+    };
+    let g = painter.layout_no_wrap(label, font_semi(10.0), fg);
+    text_centered(painter, g, rect.center().x, rect.center().y);
+    if done {
+        let c = pos2(rect.right() - 3.0, rect.bottom() - 3.0);
+        painter.circle_filled(c, 8.0, ring);
+        painter.circle_filled(c, 6.5, p.green);
+        painter.add(egui::Shape::line(
+            vec![
+                c + vec2(-3.0, 0.0),
+                c + vec2(-0.8, 2.2),
+                c + vec2(3.0, -2.2),
+            ],
+            Stroke::new(1.5_f32, Color32::WHITE),
+        ));
+    }
+}
+
+/// One hue per kind of file, so a long list can be scanned by colour first.
+fn tile_color(ext: &str) -> Color32 {
+    let c = |r: u8, g: u8, b: u8| Color32::from_rgb(r, g, b);
+    match ext {
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" => c(0xD9, 0x77, 0x06),
+        "safetensors" | "sft" | "pt" | "pth" | "ckpt" | "gguf" | "onnx" | "bin" | "h5" | "pkl"
+        | "npz" | "pt2" => c(0x7A, 0x5A, 0xF0),
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => c(0xD6, 0x4A, 0x9A),
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "opus" => c(0x0E, 0x9C, 0x8A),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "heic" | "bmp" | "tiff" => {
+            c(0x2F, 0xA0, 0x5A)
+        }
+        "dmg" | "iso" | "img" | "app" | "pkg" => c(0x4C, 0x7A, 0xF0),
+        "parquet" | "csv" | "json" | "jsonl" | "arrow" | "db" | "sqlite" | "npy" | "tfrecord"
+        | "tsv" => c(0x0F, 0x8E, 0xB5),
+        "pdf" | "md" | "txt" | "doc" | "docx" | "rst" | "ppt" | "pptx" | "xls" | "xlsx"
+        | "epub" | "html" => c(0x5B, 0x6B, 0xC0),
+        _ => c(0x8E, 0x8E, 0x93),
+    }
+}
+
+/// One sidebar entry: icon, label, and the count right-aligned. `count` is
+/// hidden when zero unless the entry is the one selected.
+fn sidebar_item(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    count: usize,
+    selected: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let col = if selected { p.accent } else { p.text };
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 8, alpha(p.accent, if p.dark { 48 } else { 26 }));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 8, p.hover);
+    }
+    let cy = rect.center().y;
+    let bg = if selected {
+        alpha(p.accent, if p.dark { 48 } else { 26 })
+    } else {
+        p.bg
+    };
+    draw_icon(
+        ui.painter(),
+        icon,
+        pos2(rect.left() + 17.0, cy),
+        if selected { p.accent } else { p.secondary },
+        bg,
+    );
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font(13.0), col);
+    ui.painter()
+        .galley(pos2(rect.left() + 36.0, cy - g.size().y * 0.5), g, col);
+    if count > 0 {
+        let g = ui.painter().layout_no_wrap(
+            count.to_string(),
+            font(12.0),
+            if selected { p.accent } else { p.tertiary },
+        );
+        ui.painter().galley(
+            pos2(rect.right() - 12.0 - g.size().x, cy - g.size().y * 0.5),
+            g,
+            p.tertiary,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// The composer's URL field: same geometry as `field`, but standing on the
+/// window background, so it is white with a hairline rather than a grey
+/// well on grey.
+fn composer_field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    width: f32,
+    hint: &str,
+    id: Option<egui::Id>,
+    leading: Option<Icon>,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 10, p.composer);
+    let focused = id
+        .map(|i| ui.ctx().memory(|m| m.has_focus(i)))
+        .unwrap_or(false);
+    painter.rect_stroke(
+        rect,
+        10,
+        Stroke::new(
+            if focused { 2.0_f32 } else { 1.0 },
+            if focused {
+                p.accent
+            } else if hovered {
+                p.secondary
+            } else {
+                p.composer_stroke
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let lead = if leading.is_some() { 24.0 } else { 0.0 };
+    in_rect(
+        ui,
+        rect.shrink2(vec2(2.0, 2.0)),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(12.0);
+            if let Some(ic) = leading {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                draw_icon(ui.painter(), ic, r.center(), p.tertiary, p.composer);
+                ui.add_space(8.0);
+            }
+            let mut te = egui::TextEdit::singleline(buf)
+                .frame(false)
+                .desired_width(width - 40.0 - lead)
+                .vertical_align(Align::Center)
+                .font(font(13.5))
+                .hint_text(RichText::new(hint).size(13.0).color(p.tertiary));
+            if let Some(id) = id {
+                te = te.id(id);
+            }
+            ui.add(te)
+        },
+    )
+}
+
+/// Drop-target hint: a dashed well with an icon and a caption. `full` is the
+/// empty-list state that fills the whole card; otherwise it is the quiet
+/// reminder under the rows.
+fn drop_hint(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    cjk: bool,
+    rect: Rect,
+    files_hovering: bool,
+    full: bool,
+) -> egui::Response {
+    let resp = ui.interact(rect, egui::Id::new(("drop-hint", full)), Sense::click());
+    let hovered = resp.hovered() || files_hovering;
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, 12, alpha(p.accent, if p.dark { 30 } else { 16 }));
+    }
+    let dash_col = if hovered { p.accent } else { p.tertiary };
+    painter.add(egui::Shape::dashed_line(
+        &rounded_rect_points(rect, 12.0),
+        Stroke::new(1.5_f32, dash_col),
+        7.0,
+        5.0,
+    ));
+    let cy = rect.center().y;
+    let icon_c = pos2(rect.center().x, cy - (if full { 34.0 } else { 18.0 }));
+    painter.circle_filled(icon_c, 22.0, alpha(p.accent, if hovered { 46 } else { 18 }));
+    draw_icon(
+        painter,
+        Icon::Download,
+        icon_c,
+        if hovered { p.accent } else { p.secondary },
+        alpha(p.accent, 18),
+    );
+    let title = if full {
+        l(cjk, "把链接或文件拖到这里", "Drop links or files here")
+    } else {
+        l(
+            cjk,
+            "拖放链接或文件到这里，即可添加下载",
+            "Drop links or files here to add downloads",
+        )
+    };
+    let sub = if full {
+        Some(l(
+            cjk,
+            "或点这里，粘贴链接后回车",
+            "or click here, paste a link and press Enter",
+        ))
+    } else {
+        None
+    };
+    text_centered(
+        painter,
+        painter.layout_no_wrap(
+            title.to_owned(),
+            font(if full { 15.0 } else { 12.5 }),
+            if hovered { p.text } else { p.secondary },
+        ),
+        rect.center().x,
+        cy + (if full { 12.0 } else { 18.0 }),
+    );
+    if let Some(sub) = sub {
+        text_centered(
+            painter,
+            painter.layout_no_wrap(sub.to_owned(), font(12.5), p.secondary),
+            rect.center().x,
+            cy + 34.0,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// A closed loop of points around a rounded rectangle, for dashed outlines.
+fn rounded_rect_points(r: Rect, cr: f32) -> Vec<Pos2> {
+    let n = 6;
+    let corners = [
+        (r.right() - cr, r.top() + cr, -90.0),
+        (r.right() - cr, r.bottom() - cr, 0.0),
+        (r.left() + cr, r.bottom() - cr, 90.0),
+        (r.left() + cr, r.top() + cr, 180.0),
+    ];
+    let mut pts = Vec::with_capacity(corners.len() * (n + 1));
+    for (cx, cy, a0) in corners {
+        for i in 0..=n {
+            let a = (a0 + 90.0 * i as f32 / n as f32).to_radians();
+            pts.push(pos2(cx + cr * a.cos(), cy + cr * a.sin()));
+        }
+    }
+    pts
+}
+
+/// Hand-drawn 4 px bar. `egui::ProgressBar` takes its trough colour from
+/// `visuals.extreme_bg_color`, which differs from the card and reads as a
+/// stray dash rather than a bar.
+fn progress_bar(painter: &egui::Painter, rect: Rect, frac: f32, fill: Color32, p: &Palette) {
+    painter.rect_filled(rect, 2, p.track);
     if frac > 0.0 {
         // A minimum stub keeps 0.4% from rendering as nothing at all.
-        let fw = (w * frac).max(7.0).min(w);
-        let f = egui::Rect::from_min_size(rect.min, Vec2::new(fw, rect.height()));
-        ui.painter().rect_filled(f, r, fill);
+        let fw = (rect.width() * frac).max(7.0).min(rect.width());
+        let f = Rect::from_min_size(rect.min, vec2(fw, rect.height()));
+        painter.rect_filled(f, 2, fill);
     }
 }
 
 /// Progress for a stream whose total size the server never declared.
 ///
-/// Unknown length is not "0%": it means the bar cannot express progress at all,
-/// so it sweeps instead of filling. Clipped to the trough so the stub cannot
-/// paint past the rounded ends.
-fn indeterminate_bar(ui: &mut egui::Ui, fill: Color32, p: &Palette, time: f64) {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
-    let r = CornerRadius::same(3);
-    let painter = ui.painter();
-    painter.rect_filled(rect, r, p.track);
+/// Unknown length is not "0%": it means the bar cannot express progress at
+/// all, so it sweeps instead of filling.
+fn indeterminate_bar(painter: &egui::Painter, rect: Rect, fill: Color32, p: &Palette, time: f64) {
+    let w = rect.width();
+    painter.rect_filled(rect, 2, p.track);
     if w <= 1.0 {
         return;
     }
@@ -2134,16 +4483,227 @@ fn indeterminate_bar(ui: &mut egui::Ui, fill: Color32, p: &Palette, time: f64) {
     let x0 = x.max(0.0);
     let x1 = (x + stub).min(w);
     if x1 > x0 {
-        let f = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + x0, rect.min.y),
-            Vec2::new(x1 - x0, rect.height()),
+        let f = Rect::from_min_size(
+            pos2(rect.min.x + x0, rect.min.y),
+            vec2(x1 - x0, rect.height()),
         );
-        painter.rect_filled(f, r, fill);
+        painter.rect_filled(f, 2, fill);
     }
+}
+
+/// Three-way speed switch: a snail (release bandwidth), a gauge (the global
+/// smart cap) and a lightning bolt (full speed). One icon language, unlike the
+/// old snail / "Auto" / bolt mix.
+fn speed_control(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    cjk: bool,
+    settings: &Settings,
+    profile: SpeedProfile,
+    width: f32,
+) -> Option<SpeedProfile> {
+    let idx = match profile {
+        SpeedProfile::Throttle => 0,
+        SpeedProfile::Smart => 1,
+        SpeedProfile::Turbo => 2,
+    };
+    // The tooltip names the cap each position really applies, so the switch
+    // explains itself without a trip to Settings.
+    let cap_of = |pr: SpeedProfile| -> String {
+        match settings.profile_speed_for(pr) {
+            "" => l(cjk, "不限速", "unlimited").to_string(),
+            cap => format!("{} {}", l(cjk, "限速", "cap"), cap),
+        }
+    };
+    let tips = [
+        format!(
+            "{} · {}",
+            l(cjk, "省流", "Throttle"),
+            cap_of(SpeedProfile::Throttle)
+        ),
+        format!(
+            "{} · {}",
+            l(cjk, "智能", "Smart"),
+            cap_of(SpeedProfile::Smart)
+        ),
+        format!(
+            "{} · {}",
+            l(cjk, "极速", "Turbo"),
+            l(cjk, "不限速，新任务 64 连接", "unlimited, 64 connections")
+        ),
+    ];
+    let widths = [width / 3.0; 3];
+    segmented_core(
+        ui,
+        p,
+        egui::Id::new("speed-switch"),
+        &widths,
+        30.0,
+        idx,
+        |ui, cell, i, on, resp| {
+            let col = if on { p.accent } else { p.secondary };
+            let c = cell.center();
+            match i {
+                0 => draw_snail(ui.painter(), c, col),
+                1 => draw_gauge(ui.painter(), c, col),
+                _ => draw_bolt(ui.painter(), c, col),
+            }
+            resp.on_hover_text(tips[i].as_str());
+        },
+    )
+    .map(|i| match i {
+        0 => SpeedProfile::Throttle,
+        2 => SpeedProfile::Turbo,
+        _ => SpeedProfile::Smart,
+    })
+}
+
+/// Snail: a spiral shell, a low body arc, a head and two feelers.
+fn draw_snail(painter: &egui::Painter, c: Pos2, col: Color32) {
+    let st = Stroke::new(1.5_f32, col);
+    let shell = c + vec2(-2.0, -1.5);
+    painter.add(egui::Shape::ellipse_stroke(shell, vec2(9.2, 9.2), st));
+    painter.add(egui::Shape::ellipse_stroke(shell, vec2(4.2, 4.2), st));
+    painter.add(egui::Shape::line(
+        vec![
+            c + vec2(-5.0, 2.0),
+            c + vec2(-1.5, 4.2),
+            c + vec2(3.0, 4.2),
+            c + vec2(5.0, 1.8),
+        ],
+        st,
+    ));
+    painter.add(egui::Shape::circle_filled(c + vec2(5.0, 0.8), 1.9, col));
+    let feeler = Stroke::new(1.2_f32, col);
+    for (base, tip) in [
+        (c + vec2(4.6, -0.6), c + vec2(4.0, -3.6)),
+        (c + vec2(5.6, -0.6), c + vec2(6.8, -3.2)),
+    ] {
+        painter.add(egui::Shape::line(vec![base, tip], feeler));
+        painter.add(egui::Shape::circle_filled(tip, 1.0, col));
+    }
+}
+
+/// Gauge: a half-dial and a needle - the "capped, but not crawling" position.
+fn draw_gauge(painter: &egui::Painter, c: Pos2, col: Color32) {
+    let st = Stroke::new(1.5_f32, col);
+    let r = 6.4;
+    let mut pts = Vec::new();
+    for i in 0..=14 {
+        let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 14.0;
+        pts.push(c + vec2(r * a.cos(), r * a.sin()));
+    }
+    painter.add(egui::Shape::line(pts, st));
+    let a = (-50.0_f32).to_radians();
+    painter.add(egui::Shape::line(
+        vec![c, c + vec2((r - 0.8) * a.cos(), (r - 0.8) * a.sin())],
+        Stroke::new(1.8_f32, col),
+    ));
+    painter.add(egui::Shape::circle_filled(c, 1.8, col));
+    painter.add(egui::Shape::hline(c.x - r..=c.x + r, c.y + 4.4, st));
+}
+
+/// Lightning bolt: a concave outline. `convex_polygon` cannot fill this shape,
+/// so a rounded 2 px stroke keeps the zigzag crisp at small sizes.
+fn draw_bolt(painter: &egui::Painter, c: Pos2, col: Color32) {
+    let pts = vec![
+        c + vec2(1.5, -7.0),
+        c + vec2(-4.0, 0.5),
+        c + vec2(0.0, 0.5),
+        c + vec2(-2.0, 7.0),
+        c + vec2(4.5, -1.5),
+        c + vec2(0.5, -1.5),
+    ];
+    let mut closed = pts.clone();
+    closed.push(pts[0]);
+    painter.add(egui::Shape::line(closed, Stroke::new(1.9_f32, col)));
 }
 
 // -------------------------------------------------------------------- helpers
 
+/// Last throughput sample seen for a task, held briefly across stalls.
+///
+/// The engine samples bytes once per second. When a peer stalls for a slice of
+/// that window the delta is exactly zero, so `speed_bps` legitimately reports 0 -
+/// and simply dropping the string made the metrics line blink once a second
+/// and the row reflow under the cursor. Holding the previous value for a few
+/// seconds is honest (it is still the rate we last measured) and makes the row
+/// stop jumping; the TTL keeps a genuinely dead task from claiming a rate.
+struct StickySpeed {
+    bps: u64,
+    eta: Option<u64>,
+    at: std::time::Instant,
+}
+
+/// Sort weight for the task list: live work first, finished work last.
+fn status_rank(status: &TaskStatus) -> u8 {
+    match status {
+        TaskStatus::Active => 0,
+        TaskStatus::Paused => 1,
+        TaskStatus::Pending => 2,
+        TaskStatus::Error => 3,
+        TaskStatus::Complete => 4,
+        TaskStatus::Canceled => 5,
+    }
+}
+
+fn status_text(status: &TaskStatus, cjk: bool) -> &'static str {
+    match (status, cjk) {
+        (TaskStatus::Pending, true) => "等待中",
+        (TaskStatus::Pending, false) => "Waiting",
+        (TaskStatus::Active, true) => "下载中",
+        (TaskStatus::Active, false) => "Downloading",
+        (TaskStatus::Paused, true) => "已暂停",
+        (TaskStatus::Paused, false) => "Paused",
+        (TaskStatus::Complete, true) => "已完成",
+        (TaskStatus::Complete, false) => "Done",
+        (TaskStatus::Error, true) => "失败",
+        (TaskStatus::Error, false) => "Failed",
+        (TaskStatus::Canceled, true) => "已取消",
+        (TaskStatus::Canceled, false) => "Cancelled",
+    }
+}
+
+/// Open a native "choose a file" dialog without adding a GUI dependency.
+/// Uses the OS command available on each platform; returns the chosen path in
+/// a form hauler can submit (a `.torrent` path or a URL).
+fn native_file_pick() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let out = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to activate",
+            "-e",
+            "set p to choose file with prompt \"Select a .torrent file\"",
+            "-e",
+            "return POSIX path of p",
+        ])
+        .output();
+    #[cfg(target_os = "windows")]
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='Torrent|*.torrent'; if($d.ShowDialog() -eq 'OK'){$d.FileName}",
+        ])
+        .output();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let out = std::process::Command::new("zenity")
+        .args(["--file-selection", "--title=Select a .torrent file"])
+        .output();
+
+    match out {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+        _ => None,
+    }
+}
 
 fn file_name(path: &str) -> &str {
     Path::new(path)
@@ -2182,7 +4742,9 @@ fn reveal_in_file_manager(path: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").args(["-R", path]).spawn();
+        let _ = std::process::Command::new("open")
+            .args(["-R", path])
+            .spawn();
     }
     #[cfg(target_os = "windows")]
     {

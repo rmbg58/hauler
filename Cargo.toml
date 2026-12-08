@@ -1,6 +1,6 @@
 [package]
 name = "hauler"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 description = "Agent-native high-performance downloader: pure Rust, MCP stdio + CLI, multi-connection Range download with mirror routing"
 license = "MIT"
@@ -10,6 +10,10 @@ name = "hauler"
 path = "src/main.rs"
 
 [dependencies]
+# Reference-counted byte buffers, the unit HTTP bodies arrive in. Already a
+# dependency of reqwest; declared here only so the engine can name the type.
+bytes = "1"
+
 # async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync", "net", "signal"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
@@ -30,8 +34,12 @@ clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 thiserror = "2"
 
-# hashing for integrity verification
-sha2 = "0.10"
+# hashing for integrity verification.
+# `asm` selects the hand-written SHA-2 core (ARMv8 SHA extensions / SHA-NI) when the
+# CPU has it and falls back to the portable implementation otherwise. Measured on
+# Apple M4: 552 MB/s -> 2465 MB/s for SHA-256, identical digests. sha1 0.10.7 has no
+# such core (its `asm` feature is empty), so there is nothing to enable for it.
+sha2 = { version = "0.10", features = ["asm"] }
 # git blob ids are SHA-1: lets repo mode verify every file against the tree API
 sha1 = "0.10"
 hex = "0.4"

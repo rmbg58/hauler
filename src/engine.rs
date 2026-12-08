@@ -8,8 +8,12 @@ use crate::model::{Chunk, TaskKind, TaskMeta, TaskStatus};
 use crate::ratelimit::Limiter;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::future::try_join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{File, OpenOptions};
@@ -31,16 +35,114 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// `REQUEST_TIMEOUT` only covers the response headers.
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CHUNK_RETRIES: u32 = 5; // per-chunk retry budget with exponential backoff
+/// How long a removed task stays in the state file as a tombstone.
+///
+/// The tombstone is what stops another process that still holds the task in
+/// memory from writing it back on its next save. A process that has not read
+/// the state file for this long may still resurrect such a task, so the window
+/// is deliberately long: it only exists to keep the file from growing forever.
+const TOMBSTONE_RETENTION_SECS: u64 = 30 * 24 * 3600;
 /// Sentinel message for "the user paused or cancelled mid-stream". Carried as an
 /// error because it travels up through `?`, but it is not a failure and must not
 /// consume the retry budget or colour the task red.
 const HALTED: &str = "hauler: transfer halted";
+/// How long `submit` keeps listening for the other candidates after the first
+/// one answered. Long enough to rank a mirror that is only slightly slower,
+/// short enough that one dead mirror cannot hold up the task.
+const PROBE_GRACE: Duration = Duration::from_millis(400);
+/// A response opened by `submit` and not yet consumed by `start` is only good
+/// for this long; after that the server may have closed it.
+const PRIMED_TTL: Duration = Duration::from_secs(30);
+/// Shortest silence on a connection before it is treated as stalled. A healthy
+/// connection delivers data many times a second even on a bad link; one that
+/// goes quiet for this long is almost always dead. Doubled on every stall of
+/// the same chunk (see `stall_timeout`), so a merely jittery link gets its old
+/// patience back after a false alarm.
+const STALL_FLOOR: Duration = Duration::from_secs(3);
+/// Longest silence ever tolerated, whatever the retry count: the previous
+/// fixed 60 s limit, now the ceiling instead of the floor.
+const STALL_CEILING: Duration = READ_IDLE_TIMEOUT;
+/// A single write to the output file is split into pieces no larger than this,
+/// so that a chunk whose tail is handed to another connection (`steal_tail`)
+/// can never receive a write that reaches into the handed-over part.
+const MAX_WRITE_PIECE: usize = 256 * 1024;
+
+/// What a source said about itself in its response headers.
+#[derive(Debug, Clone)]
+struct SourceInfo {
+    total: u64,
+    supports_range: bool,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    latency: Duration,
+}
+
+/// Responses already opened by `submit`, per task id: the URL the response
+/// came from, when it was opened (old ones are dropped), and the body.
+type PrimedResponses = HashMap<String, (String, tokio::time::Instant, reqwest::Response)>;
 
 #[derive(Clone)]
 pub struct Engine {
     client: reqwest::Client,
     work_dir: PathBuf,
     state: Arc<Mutex<Vec<TaskMeta>>>,
+    /// What the state file looked like the last time this process read it or
+    /// wrote it. Reading the file is O(tasks); the download loop and the GUI
+    /// ask "did another process change anything?" many times a second, and the
+    /// answer is almost always no. Comparing the file's identity first turns
+    /// that into one `stat`.
+    disk: Arc<std::sync::Mutex<StateStamp>>,
+    /// The one background checkpoint loop for every transfer this process runs.
+    live: Arc<std::sync::Mutex<Live>>,
+    /// Responses already opened by `submit`, per task: the chosen source has
+    /// started sending and the first chunk continues that same response.
+    primed: Arc<Mutex<PrimedResponses>>,
+    /// Lower bound for the stall timer. Tests shorten it so a stalled peer is
+    /// detected in milliseconds instead of seconds.
+    stall_floor: Duration,
+    /// Process-wide speed override for the GUI slider. `-1` = no override,
+    /// `0` = unlimited, `>0` = aggregate bytes/sec. Cloned engines share it,
+    /// so changing the slider retunes every running chunk in this process.
+    speed_override: Arc<AtomicI64>,
+}
+
+/// Identity of the state file as last seen: a replacement (every save writes a
+/// new file and renames it into place) always changes the inode, and an
+/// in-place edit by a tool or a hand changes the mtime or the length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StateStamp {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl StateStamp {
+    fn of(path: &Path) -> StateStamp {
+        match std::fs::metadata(path) {
+            Ok(m) => StateStamp {
+                mtime: m.modified().ok(),
+                len: m.len(),
+                #[cfg(unix)]
+                ino: {
+                    use std::os::unix::fs::MetadataExt;
+                    m.ino()
+                },
+            },
+            // No file yet. That is a real, stable state of the directory, not
+            // "unknown": nothing can change it without creating the file.
+            Err(_) => StateStamp { mtime: None, len: 0, #[cfg(unix)] ino: 0 },
+        }
+    }
+}
+
+/// Tasks whose transfer runs in this process, plus the checkpoint loop.
+#[derive(Default)]
+struct Live {
+    running: std::collections::HashSet<String>,
+    /// Bytes already counted at the previous checkpoint, per running task.
+    last: std::collections::HashMap<String, (u64, tokio::time::Instant)>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Engine {
@@ -55,7 +157,24 @@ impl Engine {
             .connect_timeout(Duration::from_secs(15))
             .build()?;
         let state = Arc::new(Mutex::new(Self::load_state(&work_dir)));
-        Ok(Self { client, work_dir, state })
+        let stamp = StateStamp::of(&Self::state_path(&work_dir));
+        Ok(Self {
+            client,
+            work_dir,
+            state,
+            disk: Arc::new(std::sync::Mutex::new(stamp)),
+            live: Arc::new(std::sync::Mutex::new(Live::default())),
+            primed: Arc::new(Mutex::new(HashMap::new())),
+            stall_floor: STALL_FLOOR,
+            speed_override: Arc::new(AtomicI64::new(-1)),
+        })
+    }
+
+    /// Set (or clear with `-1`) the process-wide speed cap. Takes effect on the
+    /// next read by every running chunk - no task restart needed.
+    #[allow(dead_code)] // called by the optional GUI feature
+    pub fn set_speed_override(&self, bytes_per_sec: i64) {
+        self.speed_override.store(bytes_per_sec, Ordering::Relaxed);
     }
 
     fn state_path(work_dir: &Path) -> PathBuf {
@@ -109,11 +228,40 @@ impl Engine {
     ///     how the GUI sees a download an agent started. The one exception is a
     ///     task both sides call `active`: our chunk offsets are newer than the
     ///     last 1 s checkpoint, so we keep ours.
+    ///
+    /// On write, merge in tasks this process does not hold (see `merge_from_disk`).
     fn absorb_foreign(&self, memory: &mut Vec<TaskMeta>) {
+        self.merge_from_disk_if_changed(memory, true);
+    }
+
+    fn merge_from_disk(&self, memory: &mut Vec<TaskMeta>) {
+        self.merge_from_disk_if_changed(memory, false);
+    }
+
+    /// Apply the shared state file to `memory`, but only when the file is not
+    /// the one this process already read or wrote. Returns whether it was read.
+    ///
+    /// Every save replaces the file, and any other edit changes its mtime or
+    /// size, so "same identity" means "same content" on any filesystem with
+    /// sub-second timestamps (APFS, NTFS, ext4). On a filesystem with one-second
+    /// timestamps (HFS+) an in-place, same-length rewrite within the same second
+    /// as our own save is only noticed at the next differing stamp.
+    fn merge_from_disk_if_changed(&self, memory: &mut Vec<TaskMeta>, on_write: bool) -> bool {
+        let path = Self::state_path(&self.work_dir);
+        let now = StateStamp::of(&path);
+        {
+            let mut seen = self.disk.lock().unwrap_or_else(|p| p.into_inner());
+            if *seen == now {
+                return false;
+            }
+            // Recorded before the read: if another process saves in between, the
+            // file no longer has this identity and the next call reads again.
+            *seen = now;
+        }
         for d in Self::load_state(&self.work_dir) {
             match memory.iter_mut().find(|m| m.task_id == d.task_id) {
                 None => memory.push(d),
-                Some(m) => {
+                Some(m) if on_write => {
                     // Adopt a status change only if it is strictly more recent
                     // than ours. Copying just the transition (not the counters)
                     // keeps our live byte offsets intact.
@@ -126,13 +274,6 @@ impl Engine {
                         m.removed_at = d.removed_at;
                     }
                 }
-            }
-        }
-    }
-
-    fn merge_from_disk(&self, memory: &mut Vec<TaskMeta>) {
-        for d in Self::load_state(&self.work_dir) {
-            match memory.iter_mut().find(|m| m.task_id == d.task_id) {
                 Some(m) => {
                     let take_disk = if d.status_seq != m.status_seq {
                         // Higher sequence = the later transition. This is what lets
@@ -151,14 +292,21 @@ impl Engine {
                         m.eta_secs = d.eta_secs.or(m.eta_secs);
                     }
                 }
-                None => memory.push(d),
             }
         }
+        true
     }
 
     async fn persist(&self) -> Result<()> {
         let mut state = self.state.lock().await;
         self.absorb_foreign(&mut state);
+        // A tombstone only has to outlive the processes that may still hold the
+        // task; past that it is dead weight that every read and write pays for.
+        let now = Self::now();
+        state.retain(|t| match t.removed_at {
+            Some(r) => now.saturating_sub(r) < TOMBSTONE_RETENTION_SECS,
+            None => true,
+        });
         let bytes = serde_json::to_vec_pretty(&*state)?;
         let path = Self::state_path(&self.work_dir);
         // Unique per process: two writers sharing one temp name can rename a file
@@ -171,7 +319,10 @@ impl Engine {
             use std::os::unix::fs::PermissionsExt;
             let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
         }
-        tokio::fs::rename(tmp, path).await?;
+        tokio::fs::rename(&tmp, &path).await?;
+        // From here on the file on disk is ours; remember its identity so the
+        // next "did anything change?" is answered by a stat instead of a read.
+        *self.disk.lock().unwrap_or_else(|p| p.into_inner()) = StateStamp::of(&path);
         Ok(())
     }
 
@@ -187,6 +338,103 @@ impl Engine {
         }
         t.status = s;
         t.updated_at = Self::now();
+    }
+
+    /// Register a transfer that runs in this process and start the checkpoint
+    /// loop if it is not running.
+    ///
+    /// There is one loop per process, not one per task. Each loop used to read
+    /// and rewrite the whole state file every second for its own task, so
+    /// eight concurrent downloads re-parsed the same file sixteen times a
+    /// second. Now every running task shares one read and one write per tick.
+    fn begin_transfer(&self, id: &str) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        live.running.insert(id.to_string());
+        // A resumed task starts a new measurement window.
+        live.last.remove(id);
+        if live.handle.is_none() {
+            let engine = self.clone();
+            live.handle = Some(tokio::spawn(async move { engine.checkpoint_loop().await }));
+        }
+    }
+
+    /// Drop a finished transfer from the checkpoint loop right away instead of
+    /// at its next tick. The loop also notices on its own, so a path that
+    /// returns early without calling this is merely one tick late.
+    fn end_transfer(&self, id: &str) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        live.running.remove(id);
+        live.last.remove(id);
+    }
+
+    /// Once a second: adopt status changes from other processes, refresh live
+    /// speed and ETA for every running task, and write one checkpoint.
+    async fn checkpoint_loop(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            // Adopt status changes made by another process (a pause clicked in the
+            // GUI, a cancel from a second CLI call). Without this the transfer
+            // keeps running and this loop writes `active` back over the request
+            // every second.
+            self.sync().await;
+
+            let now = tokio::time::Instant::now();
+            let mut finished: Vec<String> = Vec::new();
+            {
+                let mut state = self.state.lock().await;
+                let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+                let running: Vec<String> = live.running.iter().cloned().collect();
+                for id in running {
+                    // Borrow split: the loop body needs `live` as well as `state`.
+                    let Some(t) = state.iter_mut().find(|t| t.task_id == id) else {
+                        finished.push(id);
+                        continue;
+                    };
+                    if t.status != TaskStatus::Active {
+                        finished.push(id);
+                        continue;
+                    }
+                    // Live throughput over the last ~1s window.
+                    let bytes: u64 = t.chunks.iter().map(|c| c.downloaded).sum();
+                    if let Some((prev_bytes, prev_t)) = live.last.get(&id) {
+                        let elapsed = now.duration_since(*prev_t).as_secs_f64();
+                        if elapsed > 0.0 && bytes >= *prev_bytes {
+                            let bps = ((bytes - prev_bytes) as f64 / elapsed) as u64;
+                            t.speed_bps = Some(bps);
+                            // ETA only meaningful when total length is known
+                            t.eta_secs = if bps > 0 {
+                                t.total_len
+                                    .filter(|&total| total > 0)
+                                    .map(|total| total.saturating_sub(bytes) / bps)
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                    live.last.insert(id, (bytes, now));
+                }
+            } // both locks released before persist
+            {
+                let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+                for id in finished {
+                    live.running.remove(&id);
+                    live.last.remove(&id);
+                }
+                let running: Vec<String> = live.running.clone().into_iter().collect();
+                live.last.retain(|k, _| running.contains(k));
+            }
+            if let Err(e) = self.persist().await {
+                warn!(error = %e, "periodic checkpoint failed");
+            }
+            let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+            if live.running.is_empty() {
+                // Unregister under the same lock `begin_transfer` registers
+                // with, so a task that starts at this moment restarts the loop.
+                live.handle = None;
+                break;
+            }
+        }
     }
 
     pub fn task_id(url: &str, output: &str, headers: &[(String, String)]) -> String {
@@ -237,7 +485,7 @@ impl Engine {
     /// the candidate URL differs from the URL the user submitted. `--mirror-auth`
     /// turns the filtering off for sources that genuinely need it (gated HF repos
     /// that only resolve through their mirror).
-    fn public_headers<'a>(headers: &'a [(String, String)], allow: bool) -> Vec<(String, String)> {
+    fn public_headers(headers: &[(String, String)], allow: bool) -> Vec<(String, String)> {
         if allow {
             return headers.to_vec();
         }
@@ -332,9 +580,9 @@ impl Engine {
         if !has_validator && !meta.length_known {
             return true; // nothing to compare against
         }
-        let (total, _range, etag, lmod, _lat) =
-            match self.probe(&meta.url, &self.headers_for(&meta, &meta.url)).await {
-                Ok(v) => v,
+        let (total, etag, lmod) =
+            match self.probe(&meta.url, &self.headers_for(meta, &meta.url)).await {
+                Ok(v) => (v.total, v.etag, v.last_modified),
                 Err(e) => {
                     // Can't tell right now (offline, 405 on HEAD). Resuming is
                     // still the better bet than throwing away good bytes.
@@ -381,52 +629,83 @@ impl Engine {
         self.persist().await
     }
 
-    /// Probe a URL with a HEAD request. Returns (total_len, supports_range, etag, last_modified, latency_ms).
-    async fn probe(
+    /// Total size from a `Content-Range` header.
+    ///
+    /// `bytes 0-99/100` -> 100. The forms `bytes */100` (a 416 reply) and
+    /// `bytes 0-99/*` (unknown total) are handled by the same parser.
+    fn total_from_content_range(value: &str) -> Option<u64> {
+        let after = value.trim().strip_prefix("bytes")?.trim();
+        let total = after.rsplit_once('/')?.1.trim();
+        total.parse().ok()
+    }
+
+    /// Ask a source for the file itself and read only the response headers.
+    ///
+    /// This replaces the HEAD request that used to discover size, validators and
+    /// Range support. A HEAD is a whole extra round trip that moves no bytes,
+    /// and on a cross-border link one round trip is 1.3-2.5 s - as long as the
+    /// download of a small file itself (measured: 21 KiB in 3.0 s versus 1.9 s
+    /// for a single-request client). The request is `GET` with `Range:
+    /// bytes=0-`, so:
+    ///
+    ///   * a `206` proves Range support instead of trusting `Accept-Ranges`;
+    ///   * `Content-Range` carries the total, falling back to `Content-Length`
+    ///     for servers that answer a Range without it;
+    ///   * a `200` means the server ignored the Range: single connection, and
+    ///     the body is the whole file.
+    ///
+    /// The body is deliberately left unread. The caller either drops it (closing
+    /// the connection, so no more than a few KiB are wasted) or hands it to the
+    /// first chunk of the download, which makes the probe the first byte of the
+    /// transfer. Missing Content-Length on a `200` is not an error: dynamic
+    /// endpoints stream without one, and `total = 0` marks streaming mode.
+    async fn open_source(
         &self,
         url: &str,
         headers: &[(String, String)],
-    ) -> Result<(u64, bool, Option<String>, Option<String>, u128)> {
+    ) -> Result<(SourceInfo, reqwest::Response)> {
         let started = tokio::time::Instant::now();
-        let req = Self::apply_headers(self.client.head(url), headers);
-        let resp = timeout(REQUEST_TIMEOUT, req.send())
-            .await
-            .context("HEAD request timed out")??;
-        let latency_ms = started.elapsed().as_millis();
-
-        if !resp.status().is_success() {
-            let s = resp.status();
-            return Err(anyhow!("HEAD failed: HTTP {}", s));
+        let req = Self::apply_headers(self.client.get(url), headers)
+            .header(reqwest::header::RANGE, "bytes=0-");
+        {
+            let resp = timeout(REQUEST_TIMEOUT, req.send())
+                .await
+                .with_context(|| format!("GET request timed out: {}", url))??;
+            let latency = started.elapsed();
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(anyhow!("GET failed: HTTP {} from {}", status, url));
+            }
+            let h = resp.headers();
+            let partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+            let total = match h.get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+                Some(v) => Self::total_from_content_range(v).unwrap_or(0),
+                None => h
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0),
+            };
+            let etag = h
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let last_modified = h
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Ok((
+                SourceInfo { total, supports_range: partial, etag, last_modified, latency },
+                resp,
+            ))
         }
+    }
 
-        // Missing Content-Length is NOT an error: dynamic endpoints (GitHub codeload,
-        // API exports, streams) use chunked transfer. total=0 marks streaming mode.
-        let total = resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-
-        let supports_range = resp
-            .headers()
-            .get(reqwest::header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.contains("bytes"))
-            .unwrap_or(false);
-
-        let etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let last_modified = resp
-            .headers()
-            .get(reqwest::header::LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-
-        Ok((total, supports_range, etag, last_modified, latency_ms))
+    /// Look at a source without keeping its body.
+    async fn probe(&self, url: &str, headers: &[(String, String)]) -> Result<SourceInfo> {
+        let (info, resp) = self.open_source(url, headers).await?;
+        drop(resp);
+        Ok(info)
     }
 
     fn build_chunks(total: u64, supports_range: bool, connections: usize) -> Vec<Chunk> {
@@ -445,7 +724,7 @@ impl Engine {
         // 3 MiB file would otherwise produce 48 KiB slivers and pure overhead.
         let by_size = (total / MIN_CHUNK_SIZE).max(1) as usize;
         let n = connections.clamp(1, MAX_CONNECTIONS).min(by_size);
-        let chunk_len = (total + n as u64 - 1) / n as u64;
+        let chunk_len = total.div_ceil(n as u64);
         let mut chunks = Vec::with_capacity(n);
         for i in 0..n {
             let start = i as u64 * chunk_len;
@@ -576,13 +855,22 @@ impl Engine {
             return Ok(meta);
         }
 
-        // Probe ALL candidates in parallel, then rank by HEAD latency (fastest first).
-        // This is the highest-leverage step: a fast mirror can be 10-25x faster than origin.
+        // Probe ALL candidates in parallel, use the first one that answers, and
+        // give the others a short grace period so a mirror that is only slightly
+        // slower is still ranked. Then rank by response latency (fastest first).
+        // This is the highest-leverage step: a fast mirror can be 10-25x faster
+        // than origin.
+        //
+        // Waiting for every candidate used to mean waiting for the slowest one:
+        // four GitHub candidates measured 1.4-3.2 s, so every submit paid 3.2 s
+        // even though the fastest source was known after 1.4 s. The rest of the
+        // list is only used for multi-source fallback, which a slightly late
+        // answer contributes nothing to.
         let origin = url.to_string();
-        let probe_futures: Vec<_> = candidates
+        let mut probe_futures: FuturesUnordered<_> = candidates
             .iter()
+            .cloned()
             .map(|c| {
-                let c = c.clone();
                 let engine = self.clone();
                 // A mirror is a third party: it gets the request, not the token.
                 let hdrs = if c == origin {
@@ -591,20 +879,32 @@ impl Engine {
                     Self::public_headers(&headers, mirror_auth)
                 };
                 async move {
-                    let r = engine.probe(&c, &hdrs).await;
+                    let r = engine.open_source(&c, &hdrs).await;
                     (c, r)
                 }
             })
             .collect();
-        let probe_results = futures::future::join_all(probe_futures).await;
-
-        let mut ranked: Vec<(String, u64, bool, Option<String>, Option<String>, u128)> = Vec::new();
+        let mut ranked: Vec<(String, SourceInfo)> = Vec::new();
         let mut last_err = None;
-        for (cand, r) in probe_results {
+        let mut winner: Option<(String, SourceInfo, reqwest::Response)> = None;
+        let mut grace_until: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match grace_until {
+                None => probe_futures.next().await,
+                Some(d) => tokio::select! {
+                    r = probe_futures.next() => r,
+                    _ = tokio::time::sleep_until(d) => None,
+                },
+            };
+            let Some((cand, r)) = next else { break };
             match r {
-                Ok((total, range, etag, lmod, latency)) => {
-                    info!(url = %cand, latency_ms = latency, "probe ok");
-                    ranked.push((cand, total, range, etag, lmod, latency));
+                Ok((info, resp)) => {
+                    info!(url = %cand, latency_ms = info.latency.as_millis() as u64, total = info.total, "probe ok");
+                    if winner.is_none() {
+                        grace_until = Some(tokio::time::Instant::now() + PROBE_GRACE);
+                        winner = Some((cand.clone(), info.clone(), resp));
+                    }
+                    ranked.push((cand, info));
                 }
                 Err(e) => {
                     warn!(url = %cand, "probe failed: {}", e);
@@ -612,14 +912,15 @@ impl Engine {
                 }
             }
         }
-        if ranked.is_empty() {
+        let Some((chosen_url, chosen, body)) = winner else {
             return Err(last_err.unwrap_or_else(|| anyhow!("no usable URL")));
-        }
-        // Sort by latency ascending so the fastest source is used first.
-        ranked.sort_by_key(|x| x.5);
+        };
+        ranked.sort_by_key(|(_, i)| i.latency);
 
-        let (chosen_url, total, supports_range, etag, last_modified, _latency) =
-            ranked.remove(0);
+        let (total, supports_range, etag, last_modified) =
+            (chosen.total, chosen.supports_range, chosen.etag.clone(), chosen.last_modified.clone());
+        // Remove the winner from the pool it is about to be compared against.
+        ranked.retain(|(u, _)| u != &chosen_url);
 
         // Multi-source: several mirrors holding byte-identical copies can serve DIFFERENT
         // chunks at the same time, which is how P2SP-style tools saturate a link that any
@@ -629,16 +930,18 @@ impl Engine {
         let can_parallel = total > 0 && (etag.is_some() || last_modified.is_some());
         let mut same: Vec<String> = Vec::new();
         let mut other: Vec<String> = Vec::new();
-        for (u, t, _r, e, lm, _l) in ranked {
-            if can_parallel && t == total && e == etag && lm == last_modified {
+        for (u, i) in ranked {
+            if can_parallel && i.total == total && i.etag == etag && i.last_modified == last_modified {
                 same.push(u);
             } else {
                 other.push(u);
             }
         }
         let parallel_sources = 1 + same.len();
-        // Byte-identical sources first (they may share the load), then the rest as fallback.
-        let mut ordered = same;
+        // The chosen source first, then the byte-identical ones (they may share
+        // the load), then the rest as fallback in case every identical source fails.
+        let mut ordered = vec![chosen_url.clone()];
+        ordered.extend(same);
         ordered.extend(other);
         for c in &candidates {
             if !ordered.contains(c) { ordered.push(c.clone()); }
@@ -652,7 +955,7 @@ impl Engine {
         let chunks = Self::build_chunks(total, supports_range, n);
         let now = Self::now();
         let meta = TaskMeta {
-            task_id: id,
+            task_id: id.clone(),
             kind: TaskKind::Http,
             url: chosen_url,
             origin: origin.clone(),
@@ -680,7 +983,33 @@ impl Engine {
             removed_at: None,
         };
         self.upsert(meta.clone()).await?;
+        // The probe already opened the file on the chosen source: keep that
+        // response so the first chunk continues it instead of asking again.
+        self.prime(&meta.task_id, &meta.url, body).await;
         Ok(meta)
+    }
+
+    /// Keep an already-open response for the chunk that starts at byte 0.
+    async fn prime(&self, task_id: &str, url: &str, resp: reqwest::Response) {
+        self.primed
+            .lock()
+            .await
+            .insert(task_id.to_string(), (url.to_string(), tokio::time::Instant::now(), resp));
+    }
+
+    /// Take the response opened by `submit` for this task, if it is still usable
+    /// for a request of `url` starting at byte 0. A response that sat unread for
+    /// too long is dropped: the server may have closed the connection meanwhile,
+    /// and a fresh request costs less than discovering that mid-chunk.
+    async fn take_primed(&self, task_id: &str, url: &str, start_at: u64) -> Option<reqwest::Response> {
+        if start_at != 0 {
+            return None;
+        }
+        let entry = self.primed.lock().await.remove(task_id)?;
+        match entry {
+            (u, opened, resp) if u == url && opened.elapsed() <= PRIMED_TTL => Some(resp),
+            _ => None,
+        }
     }
 
     /// Start / resume a task. Concurrent calls are safe (status guard).
@@ -785,68 +1114,58 @@ impl Engine {
 
         // Background periodic persistence: flush in-memory chunk progress to disk every 1s
         // so an abrupt kill (or power loss) can resume from the last checkpoint.
-        let persister = {
-            let engine = self.clone();
-            let tid = task_id.clone();
-            tokio::spawn(async move {
-                let mut last: Option<(u64, tokio::time::Instant)> = None;
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let now = tokio::time::Instant::now();
-
-                    // Adopt status changes made by another process (a pause
-                    // clicked in the GUI, a cancel from a second CLI call).
-                    // Without this the transfer keeps running and this loop
-                    // writes `active` back over the request every second.
-                    engine.sync().await;
-
-                    // Compute live throughput over the last ~1s window and write to meta.
-                    {
-                        let mut state = engine.state.lock().await;
-                        if let Some(t) = state.iter_mut().find(|t| t.task_id == tid) {
-                            if t.status != TaskStatus::Active { break; }
-                            let bytes: u64 = t.chunks.iter().map(|c| c.downloaded).sum();
-                            if let Some((prev_bytes, prev_t)) = last {
-                                let elapsed = now.duration_since(prev_t).as_secs_f64();
-                                if elapsed > 0.0 && bytes >= prev_bytes {
-                                    let bps = ((bytes - prev_bytes) as f64 / elapsed) as u64;
-                                    t.speed_bps = Some(bps);
-                                    // ETA only meaningful when total length is known
-                                    t.eta_secs = if bps > 0 {
-                                        t.total_len.filter(|&total| total > 0)
-                                            .map(|total| total.saturating_sub(bytes) / bps)
-                                    } else { None };
-                                }
-                            }
-                            last = Some((bytes, now));
-                        } else { break; }
-                    } // state lock released before persist
-                    if let Err(e) = engine.persist().await {
-                        warn!(error = %e, "periodic checkpoint failed");
-                    }
-                }
-            })
-        };
+        self.begin_transfer(id);
 
         let engine = self.clone();
         // One bucket shared by every connection: `--max-speed` means the task
-        // aggregate, not "each connection may use this much".
-        let limiter = Limiter::from_option(meta.max_speed);
+        // aggregate, not "each connection may use this much". The GUI slider's
+        // override rides along so a running task retunes without a restart.
+        let limiter = Limiter::with_global(
+            meta.max_speed.unwrap_or(0),
+            Some(self.speed_override.clone()),
+        );
         if let Some(cap) = meta.max_speed.filter(|&c| c > 0) {
             info!(task_id = %id, max_speed = cap, "rate limit active");
         }
-        let joined: Result<Vec<()>> = try_join_all(chunk_indices.into_iter().map(|idx| {
+        // One worker per connection. Each takes the next chunk from a shared
+        // queue; when the queue runs out it takes over the back half of
+        // whichever chunk has the most bytes left (`steal_tail`), so one slow
+        // connection cannot hold up the whole file. A fixed one-chunk-per-
+        // connection split made eight fast connections wait for the ninth:
+        // measured 3.0 s for a 512 MiB file with one connection at 1/7 speed,
+        // against 0.5 s when every connection is fast.
+        let workers = chunk_indices.len().max(1);
+        let queue = Arc::new(tokio::sync::Mutex::new(chunk_indices));
+        // Set by the first worker that fails: the others finish their current
+        // piece and stop, so a dead task does not keep downloading.
+        let give_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let joined: Result<Vec<()>> = try_join_all((0..workers).map(|_| {
             let engine = engine.clone();
             let file = file.clone();
             let task_id = task_id.clone();
             let candidates = candidates.clone();
             let limiter = limiter.clone();
+            let queue = queue.clone();
+            let give_up = give_up.clone();
             async move {
-                engine.download_chunk(&task_id, idx, file, &candidates, &limiter).await
+                loop {
+                    let Some(idx) = engine.next_piece(&task_id, &queue, meta.supports_range).await else {
+                        return Ok(());
+                    };
+                    if give_up.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Err(e) =
+                        engine.download_chunk(&task_id, idx, file.clone(), &candidates, &limiter, &give_up).await
+                    {
+                        give_up.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
             }
         }))
         .await;
-        persister.abort();
+        self.end_transfer(id);
 
         // try_join_all short-circuits on the first error
         if let Err(e) = joined {
@@ -963,6 +1282,65 @@ impl Engine {
         Ok(self.find(id).await.unwrap())
     }
 
+    /// Next piece of work for an idle connection: a chunk nobody has started,
+    /// or failing that the tail of the chunk with the most bytes left.
+    ///
+    /// `steal_tail` only applies to a file split by Range; a stream or a server
+    /// without Range support is one indivisible body.
+    async fn next_piece(
+        &self,
+        task_id: &str,
+        queue: &tokio::sync::Mutex<Vec<usize>>,
+        splittable: bool,
+    ) -> Option<usize> {
+        if let Some(idx) = queue.lock().await.pop() {
+            return Some(idx);
+        }
+        if !splittable || !self.is_active(task_id).await {
+            return None;
+        }
+        self.steal_tail(task_id).await
+    }
+
+    /// Hand the back half of the chunk with the most bytes left to whoever is
+    /// asking, and return the new chunk's index.
+    ///
+    /// The donor keeps its start and everything it has already received: its
+    /// `downloaded` counter is always a contiguous run from its own start, so
+    /// shrinking `end` is all it takes. The boundary is placed at least
+    /// `MIN_CHUNK_SIZE` above the donor's current position, and a single write
+    /// is at most `MAX_WRITE_PIECE`, so the donor's next write cannot reach into
+    /// the handed-over range even though it only learns of the split on its
+    /// next visit to the state.
+    ///
+    /// Byte accounting is unchanged: the two chunks still cover exactly the
+    /// bytes the one chunk covered.
+    async fn steal_tail(&self, task_id: &str) -> Option<usize> {
+        let mut state = self.state.lock().await;
+        let t = state.iter_mut().find(|t| t.task_id == task_id)?;
+        if !t.supports_range {
+            return None;
+        }
+        let remaining = |c: &Chunk| (c.end + 1).saturating_sub(c.start + c.downloaded);
+        let (donor, left) = t
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.done && c.end != u64::MAX)
+            .map(|(i, c)| (i, remaining(c)))
+            .max_by_key(|(_, r)| *r)?;
+        if left < 2 * MIN_CHUNK_SIZE {
+            return None; // too small to be worth another request
+        }
+        let split = t.chunks[donor].start + t.chunks[donor].downloaded + left / 2;
+        let old_end = t.chunks[donor].end;
+        let idx = t.chunks.len();
+        t.chunks[donor].end = split - 1;
+        t.chunks.push(Chunk { index: idx, start: split, end: old_end, downloaded: 0, done: false });
+        t.updated_at = Self::now();
+        Some(idx)
+    }
+
     async fn download_chunk(
         &self,
         task_id: &str,
@@ -970,11 +1348,20 @@ impl Engine {
         file: Arc<Mutex<File>>,
         candidates: &[String],
         limiter: &Limiter,
+        give_up: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
+        use std::sync::atomic::Ordering;
         // Outer retry loop: a transient stream error on ONE chunk must not fail the
         // whole task. Each attempt re-reads chunk.downloaded so partial progress is kept.
         for attempt in 0..=MAX_CHUNK_RETRIES {
-            match self.download_chunk_once(task_id, idx, file.clone(), candidates, limiter).await {
+            if give_up.load(Ordering::Relaxed) {
+                // Another chunk ran out of retries; this task is being torn down.
+                return Ok(());
+            }
+            match self
+                .download_chunk_once(task_id, idx, file.clone(), candidates, limiter, attempt, give_up)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     // A deliberate stop is not a failure: return without burning
@@ -1009,7 +1396,21 @@ impl Engine {
             .unwrap_or(false)
     }
 
+    /// How long a connection may stay silent before it counts as stalled.
+    ///
+    /// The floor is a few seconds rather than a minute, scaled up by the round
+    /// trip time of the response (a satellite link legitimately has slow
+    /// gaps) and doubled for every stall of the same chunk: a link that keeps
+    /// tripping the short timer is jittery rather than dead, and after a few
+    /// false alarms it is given the old 60 s patience again.
+    fn stall_timeout(&self, rtt: Duration, attempt: u32) -> Duration {
+        let base = (rtt.saturating_mul(2)).max(self.stall_floor);
+        let scaled = base.saturating_mul(1u32 << attempt.min(6));
+        scaled.min(STALL_CEILING)
+    }
+
     /// One attempt at downloading a chunk across all candidate sources.
+    #[allow(clippy::too_many_arguments)]
     async fn download_chunk_once(
         &self,
         task_id: &str,
@@ -1017,7 +1418,10 @@ impl Engine {
         file: Arc<Mutex<File>>,
         candidates: &[String],
         limiter: &Limiter,
+        attempt: u32,
+        give_up: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
+        use std::sync::atomic::Ordering;
         // Re-read current progress each attempt: supports resuming a partially-written chunk.
         let meta = self.find(task_id).await.ok_or_else(|| anyhow!("task vanished"))?;
         let chunk = meta.chunks.get(idx).ok_or_else(|| anyhow!("bad chunk index"))?.clone();
@@ -1027,10 +1431,12 @@ impl Engine {
         let mut last_err = None;
         // Start each chunk on a different byte-identical mirror so they pull in parallel
         // instead of all queueing behind the single "fastest" one. Every chunk still walks
-        // the whole list, so a dead mirror just costs one failure.
+        // the whole list, so a dead mirror just costs one failure. A retry after a
+        // stall starts on the NEXT mirror: a peer that went silent once is the
+        // least promising one to ask again.
         let n_cand = candidates.len();
         let offset = if n_cand > 0 {
-            chunk.index % meta.parallel_sources.max(1).min(n_cand)
+            (chunk.index + attempt as usize) % meta.parallel_sources.max(1).min(n_cand)
         } else {
             0
         };
@@ -1040,6 +1446,11 @@ impl Engine {
             // - known size: the chunk's own remaining bytes
             // - streaming: whatever we already have (resume), else 0
             let resume_at = if streaming { chunk.downloaded } else { chunk.start + chunk.downloaded };
+            // `submit` already opened this very source at byte 0 and left the
+            // body unread. Continuing that response saves the whole round trip
+            // that a fresh request would cost - the entire saving for a small file.
+            let primed = self.take_primed(task_id, cand, resume_at).await;
+            let is_primed = primed.is_some();
             let mut req = Self::apply_headers(self.client.get(cand), &self.headers_for(&meta, cand));
             if streaming {
                 // Ask for the tail. A server that ignores Range answers 200 and resends
@@ -1050,173 +1461,237 @@ impl Engine {
             } else {
                 req = req.header(reqwest::header::RANGE, format!("bytes={}-{}", resume_at, chunk.end));
             }
-            match timeout(REQUEST_TIMEOUT, req.send()).await {
-                Ok(Ok(resp)) => {
-                    let status = resp.status();
-                    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-                        // Our resume offset is past the end of what the server holds now,
-                        // i.e. the file shrank. Retrying other mirrors would produce the
-                        // same answer, and the generic "all candidates failed" message
-                        // hides the real cause.
-                        bail!(
-                            "HTTP 416 for bytes {}-{}: the file on the server is shorter \
-                             than the partial download - it changed upstream, delete the \
-                             file and submit again",
-                            chunk.start + chunk.downloaded,
-                            chunk.end
-                        );
+            // (response, how long its headers took to arrive)
+            let sent: Result<(reqwest::Response, Duration)> = match primed {
+                // Opened during the probe; that round trip is already paid for.
+                Some(resp) => Ok((resp, Duration::ZERO)),
+                None => {
+                    let started = tokio::time::Instant::now();
+                    match timeout(REQUEST_TIMEOUT, req.send()).await {
+                        Ok(Ok(resp)) => Ok((resp, started.elapsed())),
+                        Ok(Err(e)) => {
+                            warn!(chunk = idx, url = %cand, "request error: {}", e);
+                            last_err = Some(anyhow!(e));
+                            continue;
+                        }
+                        Err(_) => {
+                            warn!(chunk = idx, url = %cand, "request timeout");
+                            last_err = Some(anyhow!("timeout"));
+                            continue;
+                        }
                     }
-                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                        || status == reqwest::StatusCode::FORBIDDEN {
-                        warn!(chunk = idx, url = %cand, "throttled/rejected: {}", status);
-                        last_err = Some(anyhow!("HTTP {} from {}", status, cand));
-                        continue;
-                    }
-                    if !status.is_success() {
-                        last_err = Some(anyhow!("HTTP {} from {}", status, cand));
-                        continue;
-                    }
+                }
+            };
+            let (resp, rtt) = sent?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                // Our resume offset is past the end of what the server holds now,
+                // i.e. the file shrank. Retrying other mirrors would produce the
+                // same answer, and the generic "all candidates failed" message
+                // hides the real cause.
+                bail!(
+                    "HTTP 416 for bytes {}-{}: the file on the server is shorter \
+                     than the partial download - it changed upstream, delete the \
+                     file and submit again",
+                    chunk.start + chunk.downloaded,
+                    chunk.end
+                );
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                warn!(chunk = idx, url = %cand, "throttled/rejected: {}", status);
+                last_err = Some(anyhow!("HTTP {} from {}", status, cand));
+                continue;
+            }
+            if !status.is_success() {
+                last_err = Some(anyhow!("HTTP {} from {}", status, cand));
+                continue;
+            }
 
-                    // Decide where this response's first byte belongs.
-                    // 206 => the body starts exactly at `resume_at`.
-                    // 200 => the server ignored Range and is resending from byte 0.
-                    //        Appending it at `resume_at` would silently corrupt the file
-                    //        (this was a real data-corruption bug), so restart instead.
-                    let write_at = if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                        resume_at
-                    } else if resume_at == 0 {
-                        0
-                    } else if chunk.start == 0 {
-                        warn!(
-                            chunk = idx, url = %cand, discarded = chunk.downloaded,
-                            "server ignored Range on resume; restarting this chunk from 0"
-                        );
-                        self.reset_chunk(task_id, idx).await;
-                        0
-                    } else {
-                        last_err = Some(anyhow!("server ignored Range mid-file on {}", cand));
-                        continue;
-                    };
+            // Decide where this response's first byte belongs.
+            // 206 => the body starts exactly at `resume_at`.
+            // 200 => the server ignored Range and is resending from byte 0.
+            //        Appending it at `resume_at` would silently corrupt the file
+            //        (this was a real data-corruption bug), so restart instead.
+            let write_at = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                resume_at
+            } else if resume_at == 0 {
+                0
+            } else if chunk.start == 0 {
+                warn!(
+                    chunk = idx, url = %cand, discarded = chunk.downloaded,
+                    "server ignored Range on resume; restarting this chunk from 0"
+                );
+                self.reset_chunk(task_id, idx).await;
+                0
+            } else {
+                last_err = Some(anyhow!("server ignored Range mid-file on {}", cand));
+                continue;
+            };
 
-                    let mut stream = resp.bytes_stream();
-                    // A streaming restart rewrites the file from scratch: drop any stale
-                    // tail left by the discarded attempt, otherwise it survives past EOF.
-                    if streaming && write_at == 0 && resume_at > 0 {
-                        let f = file.lock().await;
-                        f.set_len(0).await?;
-                    }
-                    let mut pos = write_at;
-                    loop {
-                        // Idle timeout per chunk of body, not per request: a peer that
-                        // stops sending without closing used to park this task forever.
-                        let next = timeout(READ_IDLE_TIMEOUT, futures::StreamExt::next(&mut stream)).await;
-                        let bytes = match next {
-                            Err(_) => {
-                                let mut f = file.lock().await;
-                                let _ = f.flush().await;
-                                bail!(
-                                    "no data for {}s on chunk {} (stalled peer)",
-                                    READ_IDLE_TIMEOUT.as_secs(),
-                                    idx
-                                );
-                            }
-                            Ok(None) => break,
-                            Ok(Some(Ok(b))) => b,
-                            Ok(Some(Err(e))) => {
-                                warn!(chunk = idx, url = %cand, error = ?e, "stream read failed, will retry");
-                                let mut f = file.lock().await;
-                                let _ = f.flush().await;
-                                bail!("stream error on chunk {}: {:?}", idx, e);
-                            }
-                        };
-                        let mut n = bytes.len() as u64;
-                        // Never write past this chunk's own range. A server that
-                        // answers with a longer body than requested would otherwise
-                        // spill into the next chunk's territory - the two writers
-                        // interleave and both report success.
-                        if !streaming {
-                            let remaining = (chunk.end + 1).saturating_sub(pos);
-                            if n > remaining {
-                                warn!(chunk = idx, url = %cand, extra = n - remaining, "body longer than the requested range; truncating");
-                                n = remaining;
-                            }
+            let mut stream = resp.bytes_stream();
+            // A streaming restart rewrites the file from scratch: drop any stale
+            // tail left by the discarded attempt, otherwise it survives past EOF.
+            if streaming && write_at == 0 && resume_at > 0 {
+                let f = file.lock().await;
+                f.set_len(0).await?;
+            }
+            let stall_after = self.stall_timeout(rtt, attempt);
+            let mut pos = write_at;
+            // The network hands over data in frames of unpredictable size. One
+            // frame is consumed in pieces of at most `MAX_WRITE_PIECE` so that
+            // no single write can cross into a range another connection has
+            // meanwhile taken over (see `steal_tail`).
+            let mut frame: Bytes = Bytes::new();
+            let mut cursor = 0usize;
+            loop {
+                if cursor >= frame.len() {
+                    // Idle timeout per chunk of body, not per request: a peer that
+                    // stops sending without closing used to park this task forever.
+                    match timeout(stall_after, futures::StreamExt::next(&mut stream)).await {
+                        Ok(Some(Ok(b))) => {
+                            frame = b;
+                            cursor = 0;
                         }
-                        if n == 0 { break; }
-                        // Throttle BEFORE writing: the bucket is shared by every
-                        // chunk, so the cap is the process total. Sleeping here
-                        // (not inside the file lock) keeps connections independent.
-                        limiter.acquire(n).await;
-                        {
-                            // Hold the file lock ONLY around the write, never across an
-                            // await on the network. Holding it across `stream.next()`
-                            // serialised every connection: measured 125 KiB/s at 16
-                            // connections where raw curl parallelism reached 250 KiB/s.
-                            let mut f = file.lock().await;
-                            f.seek(std::io::SeekFrom::Start(pos)).await?;
-                            f.write_all(&bytes[..n as usize]).await?;
-                        }
-                        pos += n;
-                        let mut state = self.state.lock().await;
-                        let mut halted = false;
-                        if let Some(t) = state.iter_mut().find(|t| t.task_id == task_id) {
-                            // Pause/cancel, whether set in this process or adopted
-                            // from disk, must actually stop the transfer. Checking
-                            // here costs nothing: the lock is already held, and
-                            // this is the only place the bytes advance.
-                            if t.status != TaskStatus::Active {
-                                halted = true;
-                            } else if let Some(c) = t.chunks.get_mut(idx) {
-                                c.downloaded += n;
-                                // Known-size: mark done per byte progress. Streaming: only on clean EOF.
-                                if !streaming { c.done = c.downloaded >= c.len(); }
-                            }
-                            t.updated_at = Self::now();
-                        }
-                        drop(state);
-                        if halted {
+                        Ok(Some(Err(e))) => {
+                            warn!(chunk = idx, url = %cand, error = ?e, "stream read failed, will retry");
                             let mut f = file.lock().await;
                             let _ = f.flush().await;
-                            return Err(anyhow!("{}", HALTED));
+                            bail!("stream error on chunk {}: {:?}", idx, e);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            let mut f = file.lock().await;
+                            let _ = f.flush().await;
+                            bail!(
+                                "no data for {:.1}s on chunk {} (stalled peer)",
+                                stall_after.as_secs_f64(),
+                                idx
+                            );
                         }
                     }
+                }
+                let mut n = (frame.len() - cursor).min(MAX_WRITE_PIECE) as u64;
+                // Look at the chunk's CURRENT end before writing. `steal_tail`
+                // may have handed everything from a new, earlier end to another
+                // connection while this body was streaming; writing into it
+                // would put two connections on the same bytes.
+                if !streaming {
+                    let state = self.state.lock().await;
+                    if let Some(c) = state
+                        .iter()
+                        .find(|t| t.task_id == task_id)
+                        .and_then(|t| t.chunks.get(idx))
                     {
-                        let mut f = file.lock().await;
-                        f.flush().await?;
+                        if pos > c.end {
+                            break; // this chunk is complete up to its new end
+                        }
+                        n = n.min(c.end + 1 - pos);
                     }
-                    // EOF. For a known-size chunk, "the stream ended" is NOT the same
-                    // as "the chunk is complete": a server that closes the connection
-                    // mid-body produces a clean EOF too. Marking it done here used to
-                    // strand the task - the chunk was skipped on every later resume, so
-                    // the byte count could never reach the total. Report a short body
-                    // instead, which burns one retry and resumes from where it stopped.
-                    let mut short = None;
-                    {
-                        let mut state = self.state.lock().await;
-                        if let Some(t) = state.iter_mut().find(|t| t.task_id == task_id) {
-                            if let Some(c) = t.chunks.get_mut(idx) {
-                                if streaming || c.downloaded >= c.len() {
-                                    c.done = true;
-                                } else {
-                                    short = Some((c.downloaded, c.len()));
-                                }
-                            }
+                }
+                // Never write past this chunk's own range. A server that
+                // answers with a longer body than requested would otherwise
+                // spill into the next chunk's territory - the two writers
+                // interleave and both report success.
+                if !streaming {
+                    let remaining = (chunk.end + 1).saturating_sub(pos);
+                    if n > remaining {
+                        if !is_primed {
+                            warn!(chunk = idx, url = %cand, extra = n - remaining, "body longer than the requested range; truncating");
+                        }
+                        n = remaining;
+                    }
+                }
+                if n == 0 { break; }
+                let bytes = &frame[cursor..cursor + n as usize];
+                // Throttle BEFORE writing: the bucket is shared by every
+                // chunk, so the cap is the process total. Sleeping here
+                // (not inside the file lock) keeps connections independent.
+                limiter.acquire(n).await;
+                {
+                    // Hold the file lock ONLY around the write, never across an
+                    // await on the network. Holding it across `stream.next()`
+                    // serialised every connection: measured 125 KiB/s at 16
+                    // connections where raw curl parallelism reached 250 KiB/s.
+                    let mut f = file.lock().await;
+                    f.seek(std::io::SeekFrom::Start(pos)).await?;
+                    f.write_all(bytes).await?;
+                }
+                pos += n;
+                cursor += n as usize;
+                let mut state = self.state.lock().await;
+                let mut halted = false;
+                let mut handed_over = false;
+                if let Some(t) = state.iter_mut().find(|t| t.task_id == task_id) {
+                    // Pause/cancel, whether set in this process or adopted
+                    // from disk, must actually stop the transfer. Checking
+                    // here costs nothing: the lock is already held, and
+                    // this is the only place the bytes advance.
+                    if t.status != TaskStatus::Active || give_up.load(Ordering::Relaxed) {
+                        halted = true;
+                    } else if let Some(c) = t.chunks.get_mut(idx) {
+                        if !streaming && pos > c.end + 1 {
+                            // `steal_tail` moved this chunk's end back while
+                            // this piece was being written: the part of the
+                            // piece inside the old range still counts, the
+                            // rest belongs to another connection. This chunk is
+                            // finished up to its new end.
+                            c.downloaded += n.min(c.end.saturating_sub(pos - n).saturating_add(1));
+                            if !streaming { c.done = c.downloaded >= c.len(); }
+                            handed_over = true;
+                        } else {
+                            // Count only what lies inside the (possibly
+                            // shrunk) range; a write that reaches past it
+                            // was into a range another connection owns.
+                            let inside = n.min(c.end.saturating_sub(pos - n).saturating_add(1));
+                            c.downloaded += inside;
+                            // Known-size: mark done per byte progress. Streaming: only on clean EOF.
+                            // `len` is the live length: it shrinks when the tail of
+                            // this chunk is handed to another connection.
+                            if !streaming { c.done = c.downloaded >= c.len(); }
                         }
                     }
-                    if let Some((got, want)) = short {
-                        bail!("chunk {} ended after {}/{} bytes", idx, got, want);
-                    }
-                    return Ok(());
+                    t.updated_at = Self::now();
                 }
-                Ok(Err(e)) => {
-                    warn!(chunk = idx, url = %cand, "request error: {}", e);
-                    last_err = Some(anyhow!(e));
+                drop(state);
+                if halted {
+                    let mut f = file.lock().await;
+                    let _ = f.flush().await;
+                    return Err(anyhow!("{}", HALTED));
                 }
-                Err(_) => {
-                    warn!(chunk = idx, url = %cand, "request timeout");
-                    last_err = Some(anyhow!("timeout"));
+                if handed_over {
+                    break;
                 }
             }
+            {
+                let mut f = file.lock().await;
+                f.flush().await?;
+            }
+            // EOF. For a known-size chunk, "the stream ended" is NOT the same
+            // as "the chunk is complete": a server that closes the connection
+            // mid-body produces a clean EOF too. Marking it done here used to
+            // strand the task - the chunk was skipped on every later resume, so
+            // the byte count could never reach the total. Report a short body
+            // instead, which burns one retry and resumes from where it stopped.
+            let mut short = None;
+            {
+                let mut state = self.state.lock().await;
+                if let Some(t) = state.iter_mut().find(|t| t.task_id == task_id) {
+                    if let Some(c) = t.chunks.get_mut(idx) {
+                        if streaming || c.downloaded >= c.len() {
+                            c.done = true;
+                        } else {
+                            short = Some((c.downloaded, c.len()));
+                        }
+                    }
+                }
+            }
+            if let Some((got, want)) = short {
+                bail!("chunk {} ended after {}/{} bytes", idx, got, want);
+            }
+            return Ok(());
         }
         Err(last_err.unwrap_or_else(|| anyhow!("all candidates failed for chunk {}", idx)))
     }
@@ -1694,8 +2169,9 @@ mod tests {
         engine.upsert(meta("t", TaskStatus::Complete, 4, 100)).await.unwrap();
 
         // Another process removes it: same task, next sequence, tombstoned.
+        // A fresh timestamp: a tombstone past its retention window is meant to go.
         let mut tomb = meta("t", TaskStatus::Complete, 5, 100);
-        tomb.removed_at = Some(1);
+        tomb.removed_at = Some(Engine::now());
         write_disk(&dir, vec![tomb]);
 
         // Our copy is still alive at seq 4. Rewriting state must not resurrect it.
@@ -1708,6 +2184,56 @@ mod tests {
             "a stale in-memory copy must not clear the tombstone"
         );
         assert_eq!(disk[0].status_seq, 5);
+    }
+
+    /// A tombstone only exists to outrank copies other processes still hold.
+    /// Once none can, it is dropped so the state file stops growing forever.
+    #[tokio::test]
+    async fn a_tombstone_past_its_retention_window_is_dropped() {
+        let dir = tmp_dir("tombstone-age");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let now = Engine::now();
+        let mut old = meta("old", TaskStatus::Complete, 5, 100);
+        old.removed_at = Some(now - TOMBSTONE_RETENTION_SECS - 60);
+        let mut recent = meta("recent", TaskStatus::Complete, 5, 100);
+        recent.removed_at = Some(now - 60);
+        write_disk(&dir, vec![old, recent]);
+
+        // Any save compacts; `persist` reads the file first because it changed.
+        engine.upsert(meta("live", TaskStatus::Pending, 0, 0)).await.unwrap();
+
+        let disk = Engine::load_state(&dir);
+        let mut ids: Vec<&str> = disk.iter().map(|t| t.task_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["live", "recent"], "only the expired tombstone goes");
+    }
+
+    /// Reading the state file is the expensive part of `list`. The stamp is what
+    /// lets a reader skip it: a missing file, our own save and a replacement by
+    /// another process must each be a different identity, and an untouched file
+    /// must keep the same one.
+    #[tokio::test]
+    async fn a_state_file_stamp_changes_only_when_the_file_does() {
+        let dir = tmp_dir("stamp");
+        let path = Engine::state_path(&dir);
+        let missing = StateStamp::of(&path);
+
+        let engine = Engine::new(dir.clone()).unwrap();
+        engine.upsert(meta("t", TaskStatus::Active, 3, 10)).await.unwrap();
+        let ours = StateStamp::of(&path);
+        assert_ne!(ours, missing, "creating the file is a change");
+        assert_eq!(StateStamp::of(&path), ours, "an untouched file keeps its identity");
+
+        // Another process saves: new content, same number of bytes is possible
+        // ("active" and "paused" have the same length), so size alone is not enough.
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(bytes).unwrap().replace("\"active\"", "\"paused\"");
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(StateStamp::of(&path).len, ours.len, "the test needs an equal-size rewrite");
+        assert_ne!(StateStamp::of(&path), ours, "a rewrite in place is a change");
+
+        engine.sync().await;
+        assert_eq!(engine.find("t").await.unwrap().status, TaskStatus::Paused);
     }
 
     /// `--delete-file` must not recursively delete a repo/torrent output
@@ -1876,17 +2402,44 @@ mod tests {
             .and_then(|v| v.trim().parse::<u64>().ok())
     }
 
+    /// `Range: bytes=A-B` as (start, Some(end)) or `bytes=A-` as (A, None).
+    fn range_of(req: &str) -> Option<(u64, Option<u64>)> {
+        let spec = req
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("range:"))?
+            .split_once('=')?
+            .1
+            .trim()
+            .to_string();
+        let (a, b) = spec.split_once('-')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()))
+    }
+
+    /// A range reply with the headers a real server sends: `Content-Range`
+    /// (which carries the file size) and a validator.
+    fn ranged(start: u64, end: u64, total: u64, body: &[u8], etag: &str) -> Vec<u8> {
+        let mut r = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n",
+            start,
+            end,
+            total,
+            body.len(),
+            etag
+        )
+        .into_bytes();
+        r.extend_from_slice(body);
+        r
+    }
+
     #[tokio::test]
     async fn a_truncated_body_is_never_reported_complete() {
-        // HEAD promises 4096 bytes; GET delivers 100 and closes. A clean EOF here
-        // is indistinguishable from success unless the engine checks the byte count
-        // per chunk - which is why a chunk must not be marked done on EOF alone.
+        // The headers promise bytes 0-4095; the body delivers 100 and closes. A
+        // clean EOF here is indistinguishable from success unless the engine
+        // checks the byte count per chunk - which is why a chunk must not be
+        // marked done on EOF alone. Every request gets the same short body.
         let base = serve(|req| {
-            if req.starts_with("HEAD") {
-                head(4096, "v1")
-            } else {
-                partial(&[b'x'; 100])
-            }
+            let (start, _) = range_of(req).unwrap_or((0, None));
+            ranged(start, 4095, 4096, &[b'x'; 100], "v1")
         })
         .await;
         let dir = tmp_dir("truncated");
@@ -1934,22 +2487,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_longer_than_the_requested_range_is_truncated() {
-        // The server answers bytes=0-4095 with 8192 bytes. Writing all of it would
-        // run into the next chunk's territory and the two writers would interleave;
-        // the engine must stop at the chunk boundary instead.
-        let base = serve(|req| {
-            if req.starts_with("HEAD") {
-                head(4096, "v1")
-            } else {
-                partial(&[b'a'; 8192])
-            }
-        })
-        .await;
+        // The server answers every Range with 8192 bytes. Writing all of it
+        // would run into the next chunk's territory and the two writers would
+        // interleave; the engine must stop at the chunk boundary instead. The
+        // first chunk continues the response the probe opened, whose body is
+        // the whole file rather than the chunk's own range.
+        let base = serve(|_req| ranged(0, 4095, 4096, &[b'a'; 8192], "v1")).await;
         let dir = tmp_dir("overlong");
         let engine = Engine::new(dir.clone()).unwrap();
         let out = dir.join("over.bin");
         let m = engine
-            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(2), None, vec![], None, false)
             .await
             .unwrap();
         let done = engine.start(&m.task_id).await.unwrap();
@@ -1958,6 +2506,33 @@ mod tests {
         let body = std::fs::read(&out).unwrap();
         assert_eq!(body.len(), 4096);
         assert!(body.iter().all(|b| *b == b'a'));
+    }
+
+    /// One request fewer: the response `submit` opens is the one the first
+    /// chunk reads, so a small file costs a single round trip end to end.
+    #[tokio::test]
+    async fn submit_opens_the_file_once_and_the_first_chunk_continues_it() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = requests.clone();
+        let base = serve(move |req| {
+            log.lock().unwrap().push(req.lines().next().unwrap_or("").to_string());
+            ranged(0, 1023, 1024, &[b'q'; 1024], "v1")
+        })
+        .await;
+        let dir = tmp_dir("one-request");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("q.bin");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        let done = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Complete);
+        assert_eq!(std::fs::read(&out).unwrap(), vec![b'q'; 1024]);
+
+        let gets = requests.lock().unwrap().clone();
+        assert_eq!(gets.len(), 1, "probe and download must share one request: {:?}", gets);
+        assert!(gets[0].starts_with("GET "), "{:?}", gets);
     }
 
     // ---------------------------------------------------------------
@@ -2108,16 +2683,14 @@ mod tests {
         let p2 = phase.clone();
         let base = serve(move |req| {
             let second = p2.load(std::sync::atomic::Ordering::SeqCst) == 1;
-            if req.starts_with("HEAD") {
-                return head(4096, if second { "v2" } else { "v1" });
-            }
+            let (start, _) = range_of(req).unwrap_or((0, None));
             if !second {
-                return partial(&[b'a'; 500]);
+                // Headers describe the full range; the body stops after 500 bytes.
+                let n = 500.min((4096 - start) as usize);
+                return ranged(start, 4095, 4096, &vec![b'a'; n], "v1");
             }
             // Honour the Range the client asks for, so a resume is visibly wrong.
-            let want = range_start(req).unwrap_or(0);
-            let body = vec![b'b'; (4096 - want) as usize];
-            partial(&body)
+            ranged(start, 4095, 4096, &vec![b'b'; (4096 - start) as usize], "v2")
         })
         .await;
         let dir = tmp_dir("changed");
@@ -2147,6 +2720,268 @@ mod tests {
         assert!(
             !bytes.contains(&b'a'),
             "bytes from the old version survived: the resume was not invalidated"
+        );
+    }
+
+    /// A source that answers is used right away. A mirror that accepts the
+    /// connection and then falls silent must not hold the task up until the
+    /// request timeout: the slowest candidate used to set the pace for everyone.
+    #[tokio::test]
+    async fn the_first_source_to_answer_wins_without_waiting_for_the_rest() {
+        let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = format!("http://{}", stall.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = stall.accept().await {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                // Read the request, then never answer.
+                let _ = s.flush().await;
+            }
+        });
+        let origin = serve(|req| {
+            let (start, _) = range_of(req).unwrap_or((0, None));
+            ranged(start, 1023, 1024, &[b'z'; 1024], "v1")
+        })
+        .await;
+
+        let dir = tmp_dir("first-wins");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let t0 = tokio::time::Instant::now();
+        let m = engine
+            .submit(
+                &origin,
+                "z.bin",
+                // Mirror first, as `mirrors::candidates` orders them.
+                vec![mirror.clone(), origin.clone()],
+                Some(1),
+                None,
+                vec![],
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(accepted.load(std::sync::atomic::Ordering::SeqCst), "the mirror was asked");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "submit waited for the silent mirror: {:?}",
+            elapsed
+        );
+        assert_eq!(m.url, origin, "the source that answered is the one chosen");
+    }
+
+    // ---------------------------------------------------------------
+    // Tail latency: a stalled connection and a slow connection.
+    // ---------------------------------------------------------------
+
+    /// How a `file_server` may misbehave.
+    #[derive(Default)]
+    struct Faults {
+        /// Serve ranges that start below this offset slowly: a pause of the
+        /// given length after every MiB.
+        slow_below: Option<(u64, Duration)>,
+    }
+
+    /// The byte at offset `i` of the synthetic file.
+    fn payload_byte(i: u64) -> u8 {
+        (i % 251) as u8
+    }
+
+    /// A real HTTP/1.1 server for one synthetic `total`-byte file, over tokio
+    /// rather than a canned reply, so a connection can be slow or silent.
+    async fn file_server(total: u64, faults: Arc<Faults>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let faults = faults.clone();
+                tokio::spawn(async move {
+                    // Read the request head.
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if sock.read(&mut b).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(b[0]);
+                    }
+                    let req = String::from_utf8_lossy(&head).to_string();
+                    let (start, end) = match range_of(&req) {
+                        Some((a, b)) => (a, b.unwrap_or(total - 1)),
+                        None => (0, total - 1),
+                    };
+                    let end = end.min(total - 1);
+                    let len = (end - start + 1) as usize;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nETag: \"f1\"\r\nConnection: close\r\n\r\n",
+                        start, end, total, len
+                    );
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let slow = faults.slow_below.filter(|(below, _)| start < *below);
+                    if let Some((_, pause)) = slow {
+                        // One MiB at a time, pausing after each block.
+                        let mut off = start;
+                        while off <= end {
+                            let to = (off + 1024 * 1024 - 1).min(end);
+                            send_range(&mut sock, off, to + 1).await;
+                            tokio::time::sleep(pause).await;
+                            off = to + 1;
+                        }
+                        return;
+                    }
+                    send_range(&mut sock, start, end + 1).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    /// Write bytes `from..to` of the synthetic file to `sock`.
+    async fn send_range(sock: &mut tokio::net::TcpStream, from: u64, to: u64) {
+        let mut off = from;
+        while off < to {
+            let n = 4096.min((to - off) as usize) as u64;
+            let chunk: Vec<u8> = (off..off + n).map(payload_byte).collect();
+            if sock.write_all(&chunk).await.is_err() {
+                return;
+            }
+            off += n;
+        }
+    }
+
+    fn expected_bytes(total: u64) -> Vec<u8> {
+        (0..total).map(payload_byte).collect()
+    }
+
+    /// A peer that goes silent used to park a chunk for a full minute. The
+    /// timer now gives up after a few seconds (milliseconds here), retries
+    /// from the bytes already received, and the retry succeeds.
+    #[tokio::test]
+    async fn a_stalled_connection_is_abandoned_quickly_and_resumed() {
+        // Stalls the first request for the range starting at 0.
+        let stalls = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let total = 1024 * 1024;
+        let seen_outer = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let stalls = stalls.clone();
+                let seen = seen_outer.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if sock.read(&mut b).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(b[0]);
+                    }
+                    let req = String::from_utf8_lossy(&head).to_string();
+                    let (start, _) = range_of(&req).unwrap_or((0, None));
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nETag: \"s1\"\r\nConnection: close\r\n\r\n",
+                        start, total - 1, total, total - start
+                    );
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    seen.lock().unwrap().push((start, 0));
+                    // Only the request that starts at 0 stalls, and only once:
+                    // the retry resumes further in and must be served.
+                    if start == 0 && stalls.lock().unwrap().insert(start) {
+                        // 10%, then silence with the connection held open.
+                        let chunk: Vec<u8> = (start..start + total / 10).map(payload_byte).collect();
+                        let _ = sock.write_all(&chunk).await;
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                        return;
+                    }
+                    let chunk: Vec<u8> = (start..total).map(payload_byte).collect();
+                    let _ = sock.write_all(&chunk).await;
+                });
+            }
+        });
+
+        let dir = tmp_dir("stall");
+        let mut engine = Engine::new(dir.clone()).unwrap();
+        engine.stall_floor = Duration::from_millis(300);
+        let out = dir.join("s.bin");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        let t0 = tokio::time::Instant::now();
+        let done = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Complete);
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "a stalled connection must not cost a minute: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), expected_bytes(total), "resumed bytes must line up");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests[0], (0, 0), "the first request starts at 0");
+        assert!(
+            requests.iter().any(|(s, _)| *s > 0),
+            "the retry must resume from the bytes already received: {:?}",
+            requests
+        );
+    }
+
+    /// One slow connection must not hold up the others: once the fast
+    /// connections run out of work they take over part of the slow chunk.
+    #[tokio::test]
+    async fn an_idle_connection_takes_over_part_of_a_slow_chunk() {
+        let total = 16 * 1024 * 1024;
+        // Ranges starting below 4 MiB (the first quarter, one chunk of four)
+        // move at 300 ms per MiB; everything else runs at full speed.
+        let base = file_server(
+            total,
+            Arc::new(Faults { slow_below: Some((4 * 1024 * 1024, Duration::from_millis(300))) }),
+        )
+        .await;
+        let dir = tmp_dir("steal");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("steal.bin");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(4), None, vec![], None, false)
+            .await
+            .unwrap();
+        let t0 = tokio::time::Instant::now();
+        let done = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Complete, "{:?}", done.error);
+        assert_eq!(std::fs::read(&out).unwrap(), expected_bytes(total), "every byte exactly once");
+
+        let t = engine.find(&m.task_id).await.unwrap();
+        assert!(
+            t.chunks.len() > 4,
+            "the slow chunk should have been split, {} chunks",
+            t.chunks.len()
+        );
+        // The split must not lose or duplicate a byte.
+        let covered: u64 = t.chunks.iter().map(|c| c.downloaded).sum();
+        assert_eq!(covered, total);
+        let mut ranges: Vec<(u64, u64)> = t.chunks.iter().map(|c| (c.start, c.end)).collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges[0].0, 0);
+        assert_eq!(ranges[ranges.len() - 1].1, total - 1);
+        for w in ranges.windows(2) {
+            assert_eq!(w[0].1 + 1, w[1].0, "chunks must tile the file without gaps or overlap");
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            t0.elapsed()
         );
     }
 }

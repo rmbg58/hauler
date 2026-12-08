@@ -21,6 +21,76 @@ impl Default for Theme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    System,
+    Chinese,
+    English,
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
+/// What the delete button does by default. Files are NEVER removed silently:
+/// even `RecordsAndFiles` is opt-in and the GUI still names the paths first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveAction {
+    /// Confirm with a dialog; default to records-only. Safe default.
+    Ask,
+    /// Only drop the record, never touch the file.
+    RecordsOnly,
+    /// Drop the record and offer the file in the same confirmation.
+    AskFiles,
+}
+
+impl Default for RemoveAction {
+    fn default() -> Self {
+        Self::Ask
+    }
+}
+
+/// What to do when the derived output path already exists on SUBMIT. This is a
+/// naming decision only - it must not change the engine's resume behaviour:
+/// an existing task still overwrites its own chunks in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingFile {
+    /// Add `-1`, `-2`, ... before the extension. Safe default for GUI adds.
+    Rename,
+    /// Reuse the name (CLI/MCP semantics; overwrites on resume).
+    Overwrite,
+    /// Let the user decide in the Add dialog.
+    Ask,
+}
+
+impl Default for ExistingFile {
+    fn default() -> Self {
+        Self::Rename
+    }
+}
+
+/// Global speed profile driven by the three-way slider in the status bar.
+/// `Smart` uses `max_speed`; `Throttle` uses `speed_throttle`; `Turbo` is
+/// unlimited and raises the connection count for NEW tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedProfile {
+    Throttle,
+    Smart,
+    Turbo,
+}
+
+impl Default for SpeedProfile {
+    fn default() -> Self {
+        Self::Smart
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -31,6 +101,16 @@ pub struct Settings {
     /// Default aggregate speed cap, e.g. `5M`; empty means unlimited.
     pub max_speed: String,
     pub theme: Theme,
+    /// GUI language override. System follows the CJK-font detection.
+    pub language: Language,
+    /// Delete-button policy. `Ask` is the safe default.
+    pub remove_action: RemoveAction,
+    /// Naming policy for a NEW submission whose output path already exists.
+    pub existing_file: ExistingFile,
+    /// Slider position; drives `max_speed` and `connections` for new tasks.
+    pub speed_profile: SpeedProfile,
+    /// Cap used by the turtle position. Empty falls back to `512K`.
+    pub speed_throttle: String,
 }
 
 impl Default for Settings {
@@ -40,6 +120,11 @@ impl Default for Settings {
             connections: 16,
             max_speed: String::new(),
             theme: Theme::System,
+            language: Language::System,
+            remove_action: RemoveAction::Ask,
+            existing_file: ExistingFile::Rename,
+            speed_profile: SpeedProfile::Smart,
+            speed_throttle: String::new(),
         }
     }
 }
@@ -51,7 +136,33 @@ impl Settings {
         out.connections = self.connections.clamp(1, 64);
         out.max_speed = self.max_speed.trim().to_string();
         out.download_dir = self.download_dir.trim().to_string();
+        out.speed_throttle = self.speed_throttle.trim().to_string();
+        // The turbo position always means "all connections"; storing 64 here
+        // keeps new submissions consistent with what the slider advertises.
+        if out.speed_profile == SpeedProfile::Turbo {
+            out.connections = 64;
+        }
         out
+    }
+
+    /// Effective aggregate cap for the current slider position.
+    #[allow(dead_code)] // called by the optional GUI feature
+    pub fn profile_speed(&self) -> &str {
+        self.profile_speed_for(self.speed_profile)
+    }
+
+    /// Cap for an explicit slider position. `Throttle` uses the configurable
+    /// turtle cap (default 512K), `Smart` uses the global `max_speed`, `Turbo`
+    /// is unlimited.
+    #[allow(dead_code)] // called by the optional GUI feature
+    pub fn profile_speed_for(&self, profile: SpeedProfile) -> &str {
+        match profile {
+            SpeedProfile::Throttle => {
+                if self.speed_throttle.is_empty() { "512K" } else { &self.speed_throttle }
+            }
+            SpeedProfile::Smart => &self.max_speed,
+            SpeedProfile::Turbo => "",
+        }
     }
 }
 
@@ -78,6 +189,7 @@ pub fn effective_download_dir(work_dir: &Path) -> PathBuf {
 }
 
 /// Write atomically with a pid-suffixed temp file, like `tasks.json`.
+#[allow(dead_code)] // called by the optional GUI feature and by tests
 pub fn save(work_dir: &Path, settings: &Settings) -> std::io::Result<()> {
     std::fs::create_dir_all(work_dir)?;
     let final_path = path(work_dir);
@@ -124,10 +236,49 @@ mod tests {
             connections: 32,
             max_speed: "5M".into(),
             theme: Theme::Dark,
+            language: Language::English,
+            remove_action: RemoveAction::RecordsOnly,
+            existing_file: ExistingFile::Ask,
+            speed_profile: SpeedProfile::Throttle,
+            speed_throttle: "1M".into(),
         };
         save(&dir, &s).unwrap();
         assert_eq!(load(&dir), s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_settings_file_gains_new_fields_with_safe_defaults() {
+        // A v0.2.8 settings.json has only the original four keys. It must keep
+        // working after an in-place upgrade - no migration, no data loss.
+        let dir = std::env::temp_dir().join(format!("hauler-settings-old-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            path(&dir),
+            r#"{"download_dir":"/tmp/old","connections":8,"max_speed":"2M","theme":"light"}"#,
+        )
+        .unwrap();
+        let s = load(&dir);
+        assert_eq!(s.download_dir, "/tmp/old");
+        assert_eq!(s.connections, 8);
+        assert_eq!(s.language, Language::System);
+        assert_eq!(s.remove_action, RemoveAction::Ask);
+        assert_eq!(s.existing_file, ExistingFile::Rename);
+        assert_eq!(s.speed_profile, SpeedProfile::Smart);
+        assert_eq!(s.profile_speed(), "2M");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turbo_uses_full_connections_and_no_cap() {
+        let s = Settings {
+            speed_profile: SpeedProfile::Turbo,
+            connections: 4,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.connections, 64);
+        assert!(s.profile_speed().is_empty());
     }
 
     #[test]

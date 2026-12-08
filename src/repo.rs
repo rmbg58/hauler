@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -285,12 +285,104 @@ struct TreeEntry {
 /// from; `rel` is where the bytes land under the destination directory. They
 /// differ when the user asked for a subdirectory - stripping the prefix from
 /// the URL as well would 404, since the file is not at the repo root.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Blob {
     pub path: String,
     pub rel: String,
     pub sha: String,
     pub size: u64,
+}
+
+// ---------------------------------------------------------------- tree cache
+
+/// A resolved tree listing, cached per commit.
+///
+/// The trees API is the single slowest request in repo mode: the recursive
+/// listing is ~250 B per file, and on a link that moves 20 KB/s a 1,600-file
+/// repository spends 20 s downloading a list that will never change - a tree is
+/// addressed by its commit id, so the same commit always yields the same bytes.
+/// A run that only re-verifies an already fetched tree therefore pays one
+/// `commits/<ref>` round trip instead of that download.
+///
+/// The cache holds the listing BEFORE the subdirectory filter, so one entry
+/// serves every sub-URL of the same commit.
+#[derive(Serialize, Deserialize)]
+struct TreeCache {
+    blobs: Vec<Blob>,
+    submodules: usize,
+}
+
+/// Keep the on-disk cache bounded: entries beyond this are evicted oldest first.
+const TREE_CACHE_MAX_ENTRIES: usize = 64;
+
+fn tree_cache_path(state_dir: &Path, r: &RepoRef, commit: &str) -> Option<PathBuf> {
+    // The commit id is the whole key; anything that is not a full 40-hex sha
+    // (a branch name, a typo) must not become a cache entry.
+    if commit.len() != 40 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let safe = |s: &str| -> String {
+        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    };
+    Some(state_dir.join("trees").join(format!("{}__{}__{}.json", safe(&r.owner), safe(&r.repo), commit.to_ascii_lowercase())))
+}
+
+fn load_tree_cache(path: &Path) -> Option<(Vec<Blob>, usize)> {
+    let bytes = std::fs::read(path).ok()?;
+    // A damaged or foreign file is simply a miss; the next run refetches and
+    // rewrites it. Never let a cache problem fail a download.
+    match serde_json::from_slice::<TreeCache>(&bytes) {
+        Ok(c) if !c.blobs.is_empty() => Some((c.blobs, c.submodules)),
+        _ => {
+            warn!(path = %path.display(), "ignoring unreadable tree cache entry");
+            None
+        }
+    }
+}
+
+async fn store_tree_cache(path: &Path, blobs: &[Blob], submodules: usize) {
+    let dir = match path.parent() {
+        Some(d) => d,
+        None => return,
+    };
+    let cache = TreeCache { blobs: blobs.to_vec(), submodules };
+    let bytes = match serde_json::to_vec(&cache) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    if tokio::fs::create_dir_all(dir).await.is_err() {
+        return;
+    }
+    // Atomic replace: a reader must never see a half-written entry.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+        if tokio::fs::rename(&tmp, path).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+    prune_tree_cache(dir).await;
+}
+
+/// Evict least-recently-used entries so the cache stays a cache, not a liability.
+async fn prune_tree_cache(dir: &Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let touched = e.metadata().await.map(|m| m.modified().unwrap_or(std::time::UNIX_EPOCH)).unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((touched, p));
+    }
+    if entries.len() <= TREE_CACHE_MAX_ENTRIES {
+        return;
+    }
+    entries.sort_by_key(|(t, _)| *t);
+    let excess = entries.len() - TREE_CACHE_MAX_ENTRIES;
+    for (_, p) in entries.into_iter().take(excess) {
+        let _ = tokio::fs::remove_file(p).await;
+    }
 }
 
 // -------------------------------------------------------------------- options
@@ -388,14 +480,27 @@ pub fn git_blob_sha1(content_len: u64, content: &[u8]) -> String {
 }
 
 /// Same, but streaming from disk so a 16 MiB font does not cost 16 MiB of RAM.
+///
+/// Runs on the blocking pool with `std::fs`. The old version went through
+/// `tokio::fs` for every read, which is one blocking-pool round trip per file;
+/// for 1,600 small files those round trips, not the hashing, were the whole
+/// cost (measured 0.217 s vs 0.04 s for the same tree).
 async fn file_git_sha1(path: &Path) -> Result<(String, u64)> {
-    let mut f = tokio::fs::File::open(path).await?;
-    let len = f.metadata().await?.len();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || file_git_sha1_blocking(&path))
+        .await
+        .context("hash task panicked")?
+}
+
+fn file_git_sha1_blocking(path: &Path) -> Result<(String, u64)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
     let mut h = Sha1::new();
     h.update(format!("blob {}\0", len).as_bytes());
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = f.read(&mut buf).await?;
+        let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -592,7 +697,24 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
     let started = Instant::now();
     let commit = gh.resolve_commit(&repo_ref).await?;
     info!(repo = %repo_ref.display(), %commit, "resolved repository");
-    let (mut blobs, submodules) = gh.fetch_tree(&repo_ref, &commit).await?;
+    // A tree is addressed by its commit: the same commit yields the same listing
+    // every time, so an already-fetched one is reused instead of downloaded
+    // again. This is what turns an all-hit rerun from "re-fetch the listing
+    // over a slow link" into a single ref-resolution round trip.
+    let tree_cache = tree_cache_path(&opts.state_dir, &repo_ref, &commit);
+    let (mut blobs, submodules) = match tree_cache.as_deref().and_then(load_tree_cache) {
+        Some(hit) => {
+            info!(files = hit.0.len(), "tree listing served from cache");
+            hit
+        }
+        None => {
+            let fetched = gh.fetch_tree(&repo_ref, &commit).await?;
+            if let Some(path) = tree_cache.as_deref() {
+                store_tree_cache(path, &fetched.0, fetched.1).await;
+            }
+            fetched
+        }
+    };
     if blobs.is_empty() {
         bail!("repository {} has no files at {}", repo_ref.display(), commit);
     }
@@ -979,9 +1101,8 @@ async fn fetch_chunked(
     limiter: &Limiter,
     progress: Arc<RepoProgress>,
 ) -> Result<()> {
-    let parts = (((blob.size + CHUNK_UNIT - 1) / CHUNK_UNIT) as usize)
-        .clamp(2, MAX_INTRA_FILE_CHUNKS);
-    let span = (blob.size + parts as u64 - 1) / parts as u64;
+    let parts = (blob.size.div_ceil(CHUNK_UNIT) as usize).clamp(2, MAX_INTRA_FILE_CHUNKS);
+    let span = blob.size.div_ceil(parts as u64);
     let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("blob");
     let base = target.with_file_name(format!("{}{}", fname, PART_SUFFIX));
 
@@ -1147,12 +1268,18 @@ async fn fetch_range(
 /// place. Without this a killed run leaves a `.hauler-part` next to every
 /// finished file, and the tree is no longer a faithful copy of the repo.
 async fn remove_stale_parts(target: &Path) {
-    let Some(fname) = target.file_name().and_then(|s| s.to_str()) else { return };
-    let base = target.with_file_name(format!("{}{}", fname, PART_SUFFIX));
-    let _ = tokio::fs::remove_file(&base).await;
-    for i in 0..MAX_INTRA_FILE_CHUNKS {
-        let _ = tokio::fs::remove_file(PathBuf::from(format!("{}.{}", base.display(), i))).await;
-    }
+    // Seven unlink attempts, done once on the blocking pool instead of as
+    // seven separate `tokio::fs` round trips per finished file.
+    let path = target.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else { return };
+        let base = path.with_file_name(format!("{}{}", fname, PART_SUFFIX));
+        let _ = std::fs::remove_file(&base);
+        for i in 0..MAX_INTRA_FILE_CHUNKS {
+            let _ = std::fs::remove_file(PathBuf::from(format!("{}.{}", base.display(), i)));
+        }
+    })
+    .await;
 }
 
 async fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
@@ -1280,5 +1407,85 @@ mod tests {
         assert!(check_rel_path("/etc/passwd").is_err());
         assert!(check_rel_path("./x").is_err());
         assert!(check_rel_path("").is_err());
+    }
+
+    // ------------------------------------------------ tree cache
+
+    const SHA: &str = "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f";
+
+    fn sample_tree() -> Vec<Blob> {
+        vec![
+            Blob { path: "src/a.rs".into(), rel: "src/a.rs".into(), sha: "a".repeat(40), size: 12 },
+            Blob { path: "字体.ttf".into(), rel: "字体.ttf".into(), sha: "b".repeat(40), size: 1 << 20 },
+        ]
+    }
+
+    #[test]
+    fn tree_cache_is_keyed_by_commit_only() {
+        let r = parse_github_url("https://github.com/o/r/tree/main/src").unwrap();
+        let dir = std::env::temp_dir().join("hauler-tree-cache-path");
+        let p = tree_cache_path(&dir, &r, SHA).unwrap();
+        assert!(p.ends_with(format!("trees/o__r__{}.json", SHA)), "{}", p.display());
+        // A branch name is not a stable identity and must never be cached.
+        assert!(tree_cache_path(&dir, &r, "main").is_none());
+        assert!(tree_cache_path(&dir, &r, "../etc").is_none());
+    }
+
+    #[test]
+    fn tree_cache_path_cannot_escape_its_directory() {
+        let r = parse_github_url("https://github.com/../..///r").unwrap_or_else(|_| parse_github_url("https://github.com/o/r").unwrap());
+        let dir = std::env::temp_dir().join("hauler-tree-cache-escape");
+        let p = tree_cache_path(&dir, &r, SHA).unwrap();
+        assert!(p.starts_with(dir.join("trees")), "{} escaped", p.display());
+    }
+
+    #[tokio::test]
+    async fn tree_cache_round_trips_and_survives_a_damaged_entry() {
+        let dir = std::env::temp_dir().join(format!("hauler-tree-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("trees").join("entry.json");
+        assert!(load_tree_cache(&path).is_none(), "a missing entry is a miss");
+
+        store_tree_cache(&path, &sample_tree(), 2).await;
+        let (blobs, submodules) = load_tree_cache(&path).expect("stored entry must load");
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(blobs[1].path, "字体.ttf");
+        assert_eq!(submodules, 2);
+
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(load_tree_cache(&path).is_none(), "a damaged entry is a miss, not an error");
+    }
+
+    #[tokio::test]
+    async fn tree_cache_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("hauler-tree-cache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..(TREE_CACHE_MAX_ENTRIES + 5) {
+            let path = dir.join(format!("{:03}.json", i));
+            store_tree_cache(&path, &sample_tree(), 0).await;
+            // Distinct mtimes so the eviction order is the write order.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left, TREE_CACHE_MAX_ENTRIES, "the cache must stay bounded");
+        assert!(!dir.join("000.json").exists(), "the oldest entry goes first");
+        assert!(dir.join(format!("{:03}.json", TREE_CACHE_MAX_ENTRIES + 4)).exists(), "the newest stays");
+    }
+
+    // ------------------------------------------------ local hashing
+
+    #[tokio::test]
+    async fn streaming_blob_id_matches_the_in_memory_formula() {
+        let dir = std::env::temp_dir().join(format!("hauler-blob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.bin");
+        // Larger than one read buffer so the loop actually loops.
+        let body: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &body).unwrap();
+
+        let (sha, len) = file_git_sha1(&path).await.unwrap();
+        assert_eq!(len, body.len() as u64);
+        assert_eq!(sha, git_blob_sha1(body.len() as u64, &body));
     }
 }

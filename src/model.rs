@@ -153,6 +153,11 @@ pub struct TaskResult {
     pub speed_bps: Option<u64>,
     pub eta_secs: Option<u64>,
     pub path: String,
+    /// Original link as submitted, for the GUI's "copy link" action. `origin`
+    /// is preferred over `url` (which may be a mirror host). Defaulted so old
+    /// state files and MCP clients that don't know the field still decode.
+    #[serde(default)]
+    pub url: String,
     pub sha256_verified: Option<bool>,
     /// How completeness was established: "sha256" | "size" | "git_sha1" | "unverified".
     /// "git_sha1" means every file was checked against its git blob id.
@@ -176,6 +181,11 @@ impl TaskResult {
             speed_bps: meta.speed_bps,
             eta_secs: meta.eta_secs,
             path: meta.output.clone(),
+            url: if meta.origin.trim().is_empty() {
+                meta.url.clone()
+            } else {
+                meta.origin.clone()
+            },
             sha256_verified: meta.checksum_passed,
             integrity: integrity_of(meta),
             error: meta.error.clone(),

@@ -46,6 +46,32 @@ pub fn repo_dir_name(url: &str) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
+/// Pick a non-colliding output name under `base` for the GUI's "rename" policy.
+/// `base` is the effective download directory; `name` is the derived name.
+/// Returns the name (relative to `base`), appending `-1`, `-2`, ... before the
+/// extension while a path exists. Never touches the engine's resume naming:
+/// only NEW submissions go through here.
+pub fn unique_output(base: &std::path::Path, name: &str) -> String {
+    if name.is_empty() || !base.join(name).exists() {
+        return name.to_string();
+    }
+    let path = std::path::Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = path.extension().and_then(|e| e.to_str());
+    for i in 1..10_000u32 {
+        let candidate = match ext {
+            Some(e) => format!("{}-{}.{}", stem, i, e),
+            None => format!("{}-{}", stem, i),
+        };
+        if !base.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    // Exhaustive (10k collisions) - fall back to a unique suffix rather than
+    // silently overwriting.
+    format!("{}-{}", stem, std::process::id())
+}
+
 /// `<repo>-<ref>.<ext>` for the two shapes of GitHub archive URL.
 fn github_archive_name(segs: &[&str]) -> Option<String> {
     // codeload.github.com/<owner>/<repo>/<zip|tar.gz>/refs/<heads|tags>/<ref>
@@ -79,7 +105,7 @@ fn github_archive_name(segs: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive_output, derive_submission_output};
+    use super::{derive_output, derive_submission_output, unique_output};
 
     #[test]
     fn codeload_zip_uses_repo_and_branch() {
@@ -146,5 +172,18 @@ mod tests {
             derive_submission_output("https://github.com/o/r/releases/download/v1/app.tar.gz"),
             "app.tar.gz"
         );
+    }
+
+    #[test]
+    fn unique_output_adds_a_number_before_the_extension() {
+        let dir = std::env::temp_dir().join(format!("hauler-name-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("model.gguf");
+        let _ = std::fs::write(&f, b"x");
+        assert_eq!(unique_output(&dir, "model.gguf"), "model-1.gguf");
+        let _ = std::fs::write(dir.join("model-1.gguf"), b"x");
+        assert_eq!(unique_output(&dir, "model.gguf"), "model-2.gguf");
+        assert_eq!(unique_output(&dir, "fresh.gguf"), "fresh.gguf");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,3 +5,7 @@
 *.toml.bak
 .mcp.json
 .DS_Store
+# Local working notes and benchmark plans (private, machine-specific)
+.workbuddy/
+HANDOFF-perf-analysis.md
+PERF-PLAN.md

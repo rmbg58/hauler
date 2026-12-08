@@ -114,6 +114,13 @@ impl App {
         Ok(self.engine.list().await.iter().map(TaskResult::from_meta).collect())
     }
 
+    /// Retune the aggregate speed cap for every task in this process. `-1`
+    /// clears the override, `0` is unlimited, `>0` is bytes/sec.
+    #[allow(dead_code)] // called by the optional GUI feature
+    pub fn set_speed(&self, bytes_per_sec: i64) {
+        self.engine.set_speed_override(bytes_per_sec);
+    }
+
     pub async fn pause(&self, id: &str) -> Result<TaskResult> {
         Ok(TaskResult::from_meta(&self.engine.pause(id).await?))
     }

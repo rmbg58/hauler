@@ -165,6 +165,16 @@ pub fn targets(extra_skill_dirs: &[PathBuf]) -> Vec<Target> {
         path: home.join(".codex").join("config.toml"),
         kind: Kind::CodexToml,
     });
+    v.push(Target {
+        name: "WorkBuddy MCP",
+        path: home.join(".workbuddy").join("mcp.json"),
+        kind: Kind::JsonMcpServers,
+    });
+    v.push(Target {
+        name: "Gemini CLI",
+        path: home.join(".gemini").join("settings.json"),
+        kind: Kind::JsonMcpServers,
+    });
     // Claude Code reads a project-scoped file; registering in the current
     // directory is the least surprising thing an installer can do.
     if let Ok(cwd) = std::env::current_dir() {

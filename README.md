@@ -9,7 +9,7 @@
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#安装)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
-[![binary](https://img.shields.io/badge/binary-4.4%20MB%20%2F%20full%2013%20MB-brightgreen.svg)](#三种构建形态)
+[![binary](https://img.shields.io/badge/binary-single%20file-brightgreen.svg)](#三种构建形态)
 
 绝大多数下载工具假设用户是坐在电脑前的人：输出给人看、路径是相对的、失败靠人重试。
 hauler 反过来假设调用方是 **AI agent**：stdout 只有 JSON，路径一律绝对，成功与否由证据决定而不是由文件存在决定。
@@ -93,6 +93,8 @@ $env:HAULER_VARIANT='full'; irm https://raw.githubusercontent.com/rmbg58/hauler/
 | Windsurf | `~/.codeium/windsurf/mcp_config.json` | `mcpServers.hauler` |
 | Cline (VS Code) | `…/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `mcpServers.hauler` |
 | Codex CLI | `~/.codex/config.toml` | `[mcp_servers.hauler]` 块 |
+| WorkBuddy | `~/.workbuddy/mcp.json` | `mcpServers.hauler` |
+| Gemini CLI | `~/.gemini/settings.json` | `mcpServers.hauler` |
 | Claude Code | `<当前目录>/.mcp.json` | `mcpServers.hauler` |
 | Skill 目录 | `~/.claude/skills/`、`~/.workbuddy/skills/`、`~/.config/agents/skills/` | `hauler/SKILL.md` |
 
@@ -109,9 +111,9 @@ hauler install --uninstall   # 从哪里加的就从哪里删掉
 
 不想跑脚本，从 [Releases](https://github.com/rmbg58/hauler/releases) 直接取：
 
-每个平台出两个版本，源码完全相同，只是编译时打开的 feature 不同：
+每个平台出两个版本，源码完全相同，只是编译时打开的 feature 不同；体积随平台在下列量级：
 
-| 平台 | `-` 默认版（4.4 MB，给 agent 用） | `-full` 完整版（~13 MB） |
+| 平台 | `-` 默认版（约 5–6 MB，给 agent 用） | `-full` 完整版（约 16–23 MB） |
 |---|---|---|
 | macOS Apple Silicon | `hauler-macos-arm64` | `hauler-macos-arm64-full` |
 | macOS Intel | `hauler-macos-x86_64` | `hauler-macos-x86_64-full` |
@@ -184,7 +186,7 @@ hauler repo "https://github.com/owner/name" ./name --token "$GITHUB_TOKEN" --sub
 
 ### 默认下载目录与设置
 
-GUI 链接框右上角的「设置」可以改默认下载目录、默认连接数、默认限速和外观，
+GUI 左侧栏底部的「设置」可以改默认下载目录、默认连接数、默认限速和外观，
 保存在状态目录的 `settings.json`；相对 `--output` 会基于该目录解析，CLI / MCP / GUI 共用同一份配置，
 绝对路径永远优先。也可以直接编辑这个文件（留空 `download_dir` 就等于状态目录）：
 
@@ -290,11 +292,12 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | 输出目录不可写 / 已被删除 | 任务直接置为 `error` 并给出失败的路径，不会永远停在 `active` |
 | 状态文件损坏或被截断 | 备份为 `tasks.json.corrupt` 并告警，不会把空列表回写覆盖原有任务 |
 | 多个 agent 同时操作同一任务 | `wait` 只在没有进程写入时才接管，不会启动第二个写入者 |
-| 远端文件在两次运行之间被替换 | 比对 `ETag` / `Last-Modified` / 长度，变了就作废旧分片重下，绝不把旧字节拼进新文件 |
-| 服务器传输中途挂住（不回 FIN，也不发数据） | 分片级空闲超时（60 秒）判失败并重试，任务不会永远停在 `active` |
+| 远端文件在两次运行之间被替换 | 续传前用一次 `Range: bytes=0-` GET 取回 `ETag` / `Last-Modified` / 长度，与创建任务时记录的值比对，变了就作废旧分片重下，绝不把旧字节拼进新文件 |
+| 服务器传输中途挂住（不回 FIN，也不发数据） | 分片级空闲超时判失败并重试，任务不会永远停在 `active`。阈值随往返延迟和重试次数自适应（3–60 秒，每次失败翻倍），重试优先换到下一个镜像。本机回环基准中，挂住一条连接的恢复时间从约 61 s 降到约 3.5 s |
 | 服务器返回 416 | 明确报"远端文件比分片短，已在上游变更"，而不是把所有候选试一遍再报一句"全部失败" |
 | 源站按连接限速 | 多连接分片，收益接近线性（实测 2.1x） |
-| 有多个镜像 | 并行 HEAD 探测按延迟排序，不同分片可同时来自不同镜像；原站永远是最后回退 |
+| 个别连接明显偏慢 | 空闲的工作连接从最慢的分片里接管后半段，不再等它独自拖尾。本机回环基准中，8 连接里 1 条只有 1/7 速度时，完成时间从约 3.0 s 降到 0.6–0.9 s（全部正常时 0.3–0.4 s）；实际收益取决于链路 |
+| 有多个镜像 | 不再先做一轮 HEAD 探测：直接对各候选发 `Range: bytes=0-` GET，第一个成功响应就开始下载（206 证明支持 Range，`Content-Range` 给出总长），其余候选按延迟作为回退；不同分片可同时来自不同镜像，原站永远是最后回退 |
 | 私有资源 / 受限模型 | `--bearer` 或 `-H` 注入请求头；凭据随任务持久化，续传时无需重传 |
 | 需要限制带宽 | `--max-speed` 是进程级总量上限（令牌桶），不是每连接限速 |
 | GitHub 仓库 | `submit` 自动识别仓库页 / `tree` / codeload 归档并路由到 repo 模式（GUI 同理），每文件独立校验、独立续传、blob 级去重 |
@@ -315,7 +318,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 **EOF 不等于结束。** 对一个声明了长度的分片，提前关闭的连接意味着**传输被截断**，不是"刚好下完"。
 已知长度的分片只在字节数凑齐时才置 `done`；否则按失败重试，重试耗尽后任务失败。
 
-**远端变了就重来。** 续传前先用 HEAD 取一次 `ETag` / `Last-Modified` / 长度，与创建任务时记录的值比对。
+**远端变了就重来。** 续传前先用一次 `Range: bytes=0-` GET 取 `ETag` / `Last-Modified` / 长度，与创建任务时记录的值比对。
 不一致说明上游换了文件，旧分片全部作废 —— 否则新旧字节会被拼成一个长度正确、内容错误的文件。
 
 **`complete` 与 `integrity` 是两件事：**
@@ -381,7 +384,8 @@ zip 在结构上给不了的三个能力：
 1. **每文件免费校验。** Git 的 blob id 就是 `sha1("blob <len>\0" + 内容)`，tree API 直接把它给你。
    不需要额外提供任何 hash，每个文件都能证明自己没坏。
 2. **每文件续传。** 中断后已完成的文件留在盘上，其余留 `.hauler-part`；下次重跑先重新哈希
-   （匹配的直接算跳过），再从未完成的字节位置接着拉。
+   （匹配的直接算跳过），再从未完成的字节位置接着拉。树清单按 commit 缓存在状态目录的 `trees/` 下
+   （最多保留 64 份），同一个 commit 第二次起不再下载 1.2 MB 的清单；哈希在阻塞线程池里做，不占异步执行器。
 3. **blob 级去重。** 相同内容共享同一个 blob id。仓库里 vendored 字体、预编译 `.a`
    常常在多个目录各存一份，每个唯一 blob 只下一次，其余用硬链接。
 
@@ -390,7 +394,7 @@ zip 在结构上给不了的三个能力：
 | 场景 | 结果 |
 |---|---|
 | 冷启动全量（`-c 24`） | 端到端完成，重复字体只下载一次，第三份硬链接，省 **32.87 MB** |
-| 纯复跑（全部命中） | 1665 个文件重新哈希校验 **19.78 s**，0 网络流量 |
+| 纯复跑（全部命中） | 本地重新哈希 1665 个文件约 **0.2 s**；此前记录的 19.78 s 实为下载树清单（1.22 MB）的时间，现在同一个 commit 的清单已缓存，不再下载 |
 | 单文件单流（16 MiB 字体） | ~17 KB/s，需 ~16 分钟 |
 | 单文件 4 分片（16 MiB 字体） | **233 s = 70 KB/s**，字节数精确，git blob SHA-1 通过 |
 
@@ -422,12 +426,14 @@ HAULER_THEME=dark hauler gui
 
 </details>
 
-单文件、无 WebView、纯 Rust 绘制（egui + wgpu），约 9.2 MB。界面是紧凑的表格：
-顶部排序 / 筛选 / 搜索，中部每行一个任务（大小、状态、速度、剩余时间各占固定列），
-底部常驻状态条显示总速度与进行中数量。宽大的链接框里，设置悬浮在右上、添加悬浮在右下，
-每行一个链接，支持批量粘贴与拖入。默认下载目录、连接数、限速与外观在设置里改；
-`task_id`、完整路径、镜像列表退到悬停提示。所有网络调用都在 tokio runtime 上执行 ——
-输入框和窗口不会因为一次 HEAD 探测而冻住。
+单文件、无 WebView、纯 Rust 绘制（egui + wgpu）。左侧栏是品牌、实时总速度、
+全部 / 进行中 / 已完成 / 失败四组筛选（带计数），底部是省流 / 智能 / 极速三档限速开关和设置入口。
+主区顶部是链接框（粘贴链接或拖入文件，回车开始）与唯一的实心「下载」按钮；下方一张任务卡片，
+每行依次是文件类型色块、文件名（下方是来源主机与大小）、细进度条、状态标签、速度、剩余时间，
+悬停时在该行右侧露出暂停 / 继续、复制链接、在文件夹中显示、删除记录。
+完成的任务不画满格进度条，只在类型块角上打一个绿色对勾，让已结束的区块看起来是"已归档"的。
+默认下载目录、连接数、限速与外观在设置里改；`task_id` 与完整路径退到悬停提示。
+所有网络调用都在 tokio runtime 上执行 —— 输入框和窗口不会因为一次探测而冻住。
 
 ---
 
@@ -486,10 +492,10 @@ export RUSTUP_UPDATE_ROOT="https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup"
 
 | 形态 | 命令 | 体积 | 内容 |
 |---|---|---|---|
-| **默认（agent 用）** | `cargo build --release` | 4.4 MB | MCP + CLI + HTTP 内核 + `repo` |
-| 含 GUI | `cargo build --release --features gui` | 9.2 MB | 额外有 `gui` 子命令 |
-| 含 BitTorrent | `cargo build --release --features bt` | 9.6 MB | 额外支持 `magnet:` 与 `.torrent` |
-| 全部 | `cargo build --release --features full` | ~13 MB | `gui + bt` |
+| **默认（agent 用）** | `cargo build --release` | 约 5 MB | MCP + CLI + HTTP 内核 + `repo` |
+| 含 GUI | `cargo build --release --features gui` | 约 15 MB | 额外有 `gui` 子命令 |
+| 含 BitTorrent | `cargo build --release --features bt` | 约 10 MB | 额外支持 `magnet:` 与 `.torrent` |
+| 全部 | `cargo build --release --features full` | 约 16 MB | `gui + bt` |
 
 GUI 与 BitTorrent 都是可选 feature，agent 场景完全不编译这些依赖。`bt` 会引入几十个 crate，
 首次编译约 10 分钟，所以不进默认构建。
@@ -514,7 +520,7 @@ src/
   repo.rs        GitHub tree API + 逐文件并行下载与校验
   repo_task.rs   把 repo 传输接入 submit/start/status 任务生命周期
   install.rs     一键注册到各类 agent
-  mcp_server.rs  MCP stdio 服务（9 个工具）
+  mcp_server.rs  MCP stdio 服务（10 个工具）
   cli.rs         命令行与 JSON 输出
   gui.rs         egui 界面（可选 feature）
   bt.rs          BitTorrent 封装（可选 feature）
