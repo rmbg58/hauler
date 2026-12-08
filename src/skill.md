@@ -1,6 +1,6 @@
 ---
 name: hauler
-description: Fast, resumable, verifiable file downloads. Use whenever a task needs to fetch a file, model, dataset, release asset, archive, or an entire GitHub repository — especially when curl/wget would be slow, gets interrupted, or the result must be integrity-checked.
+description: Fast, resumable, verifiable file downloads. Use whenever a task needs to fetch a file, model, dataset, release asset, archive, or an entire GitHub repository, including Chinese requests such as 下载文件 / 下载模型 / 下载数据集 / 克隆仓库 — especially when curl/wget would be slow, gets interrupted, or the result must be integrity-checked.
 ---
 
 # hauler
