@@ -4,15 +4,16 @@
 #   curl -fsSL https://raw.githubusercontent.com/rmbg58/hauler/main/scripts/install.sh | bash
 #
 # Downloads the prebuilt binary for this machine from the latest GitHub Release,
-# verifies its SHA-256, puts it on PATH, then runs `hauler install` so every AI
-# agent on the machine can call it. Re-running upgrades in place.
+# verifies its SHA-256, puts it on PATH, then asks whether to run `hauler install`
+# so every AI agent on the machine can call it. Re-running upgrades in place.
 #
 # Environment overrides:
 #   HAULER_VARIANT=full       full build: adds the GUI (`hauler gui`) and magnet links
 #   HAULER_VERSION=v0.2.0     pin a release (default: latest)
 #   HAULER_BIN_DIR=...        where the binary lands (default: ~/.local/bin)
 #   HAULER_DOWNLOAD_DIR=...   where agents save downloads (default: ~/Downloads/hauler)
-#   HAULER_NO_INSTALL=1       download only, do not touch any agent config
+#   HAULER_NO_INSTALL=1       download only, never register agents (no prompt)
+#   HAULER_INSTALL=1          register agents without prompting (for automation)
 set -euo pipefail
 
 REPO="rmbg58/hauler"
@@ -114,8 +115,34 @@ case ":$PATH:" in
     ;;
 esac
 
+# --- agent registration: ask, unless told not to ---------------------------
+# `curl ... | bash` consumes stdin for the script itself, so the prompt must
+# read from /dev/tty. Guard with stderr-is-a-tty: in CI / background jobs a
+# /dev/tty handle may open yet never deliver input, which would hang `read`.
+# With no real terminal, keep the historical behaviour and register - the
+# default answer is "yes".
+register=1
 if [ "${HAULER_NO_INSTALL:-0}" = "1" ]; then
-  printf '\nSkipped agent registration (HAULER_NO_INSTALL=1).\n'
+  register=0
+elif [ "${HAULER_INSTALL:-0}" = "1" ]; then
+  register=1
+elif [ -t 2 ] && exec 3</dev/tty 2>/dev/null; then
+  printf '\nRegister hauler with the AI agents on this machine?\n'
+  printf '  Writes an MCP entry and a SKILL.md only for agents already installed.\n'
+  printf '  Other settings are left untouched; a .bak is kept before each write.\n'
+  printf '\nRegister now? [Y/n] '
+  answer=""
+  # A 30 s timeout covers pty-attached jobs with no human (build agents):
+  # no answer falls through to the default "yes" instead of hanging.
+  IFS= read -r -t 30 answer <&3 || answer=""
+  exec 3<&-
+  case "$answer" in
+    n|N|no|NO|No) register=0 ;;
+  esac
+fi
+
+if [ "$register" = "0" ]; then
+  printf '\nSkipped agent registration. Run "hauler install" whenever you want it.\n'
   exit 0
 fi
 

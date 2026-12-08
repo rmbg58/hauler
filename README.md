@@ -68,8 +68,16 @@ Windows（PowerShell）：
 irm https://raw.githubusercontent.com/rmbg58/hauler/main/scripts/install.ps1 | iex
 ```
 
-脚本做三件事：从 GitHub Release 下载对应平台的二进制，用随发布一起提供的 SHA-256 校验它，然后执行
-`hauler install` —— 把 hauler 注册到这台机器上**已经存在**的每一个 agent。
+脚本做三件事：从 GitHub Release 下载对应平台的二进制，用随发布一起提供的 SHA-256 校验它，然后**询问**是否执行
+`hauler install` —— 把 hauler 注册到这台机器上**已经存在**的每一个 agent。默认回车即注册，输入 `n` 跳过；
+它会写 MCP 配置和 `SKILL.md`，只针对已安装的客户端，其它设置原样保留、写入前留 `.bak`。
+
+无人值守环境（CI）没有终端时会自动注册。想显式控制，可用两个环境变量：
+
+```bash
+HAULER_NO_INSTALL=1 ...   # 只装二进制，不注册 agent（不询问）
+HAULER_INSTALL=1 ...      # 直接注册，不询问（自动化用）
+```
 
 要**完整版**（额外带图形界面 `hauler gui` 与磁力/BitTorrent 支持）：
 

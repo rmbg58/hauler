@@ -3,14 +3,15 @@
 #   irm https://raw.githubusercontent.com/rmbg58/hauler/main/scripts/install.ps1 | iex
 #
 # Downloads the prebuilt binary from the latest release, verifies its SHA-256,
-# puts it in %LOCALAPPDATA%\hauler\bin, adds that to the user PATH, then runs
-# `hauler install` so every AI agent on the machine can call it.
+# puts it in %LOCALAPPDATA%\hauler\bin, adds that to the user PATH, then asks
+# whether to run `hauler install` so every AI agent on the machine can call it.
 #
 # Environment overrides:
 #   $env:HAULER_VARIANT=full  full build: adds the GUI (`hauler gui`) and magnet links
 #   $env:HAULER_VERSION       pin a release, e.g. v0.2.0 (default: latest)
 #   $env:HAULER_BIN_DIR       install directory
-#   $env:HAULER_NO_INSTALL=1  download only, do not touch any agent config
+#   $env:HAULER_NO_INSTALL=1  download only, never register agents (no prompt)
+#   $env:HAULER_INSTALL=1     register agents without prompting (for automation)
 
 $ErrorActionPreference = 'Stop'
 
@@ -73,8 +74,24 @@ try {
         Write-Host "  added $BinDir to the user PATH (new terminals only)"
     }
 
+    # Agent registration: ask by default, unless told not to. In a non-
+    # interactive session (CI) keep the historical behaviour and register.
+    $Register = 1
     if ($env:HAULER_NO_INSTALL -eq '1') {
-        Write-Host "`nSkipped agent registration (HAULER_NO_INSTALL=1)."
+        $Register = 0
+    } elseif ($env:HAULER_INSTALL -eq '1') {
+        $Register = 1
+    } elseif ([Environment]::UserInteractive) {
+        Write-Host ''
+        Write-Host 'Register hauler with the AI agents on this machine?'
+        Write-Host '  Writes an MCP entry and a SKILL.md only for agents already installed.'
+        Write-Host '  Other settings are left untouched; a .bak is kept before each write.'
+        $Answer = Read-Host 'Register now? [Y/n]'
+        if ($Answer -match '^[nN]($|o$)') { $Register = 0 }
+    }
+
+    if ($Register -eq 0) {
+        Write-Host "`nSkipped agent registration. Run `"hauler install`" whenever you want it."
         return
     }
 
