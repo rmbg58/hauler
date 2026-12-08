@@ -743,6 +743,10 @@ impl DownloadGui {
                 gui.settings_draft = Some(gui.settings.clone());
                 gui.settings_section = SettingsSection::Download;
             }
+            if std::env::var("HAULER_SNAPSHOT_SPEED").is_ok() {
+                gui.settings_draft = Some(gui.settings.clone());
+                gui.settings_section = SettingsSection::Speed;
+            }
         }
         gui
     }
@@ -921,28 +925,23 @@ impl DownloadGui {
                     });
                     ui.add_space(8.0);
                     form_row(ui, &p, 88.0, l(cjk, "连接数", "Connections"), |ui| {
-                        ui.add_sized(
-                            vec2(96.0, 32.0),
-                            egui::DragValue::new(&mut draft.connections)
-                                .range(1..=64)
-                                .speed(0.25),
-                        );
-                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        connection_slider(ui, &mut draft.connections, 150.0);
                         ui.label(
-                            RichText::new(l(cjk, "1 – 64，越大越快", "1 – 64"))
-                                .size(12.0)
-                                .color(p.tertiary),
+                            RichText::new(draft.connections.to_string())
+                                .size(13.0)
+                                .color(p.text),
                         );
                     });
                     ui.add_space(8.0);
                     form_row(ui, &p, 88.0, l(cjk, "限速", "Speed cap"), |ui| {
-                        field(ui, &p, &mut draft.speed, 120.0, "0", None, None);
+                        speed_k_field(ui, &p, &mut draft.speed, 112.0, "0", None);
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(l(
                                 cjk,
-                                "如 5M、500K；0 或留空不限速",
-                                "e.g. 5M, 500K; 0 or empty = unlimited",
+                                "KB/s；0 或留空不限速",
+                                "KB/s; 0 or empty = unlimited",
                             ))
                             .size(12.0)
                             .color(p.tertiary),
@@ -964,7 +963,20 @@ impl DownloadGui {
                             Some(Icon::Key),
                         );
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(96.0);
+                        caption(
+                            ui,
+                            &p,
+                            l(
+                                cjk,
+                                "只用于本次下载，不会写入配置文件。",
+                                "Used for this download only, never written to config.",
+                            ),
+                        );
+                    });
+                    ui.add_space(4.0);
                     form_row(ui, &p, 88.0, l(cjk, "同名文件", "If exists"), |ui| {
                         let labels = [
                             l(cjk, "自动重命名", "Auto-rename"),
@@ -1788,16 +1800,42 @@ impl DownloadGui {
                             });
                             ui.add_space(10.0);
                             form_row(ui, &p, 124.0, l(cjk, "下载目录", "Folder"), |ui| {
-                                field(ui, &p, &mut draft.download_dir, ui.available_width(), l(cjk, "留空则使用状态目录", "empty = state directory"), None, Some(Icon::Folder));
+                                // Show the effective path in the field instead of
+                                // an empty box plus a separate "Effective" label.
+                                // An untouched field keeps the empty setting, so
+                                // the folder still follows the state directory.
+                                let mut shown = if draft.download_dir.trim().is_empty() {
+                                    effective.display().to_string()
+                                } else {
+                                    draft.download_dir.clone()
+                                };
+                                let original = shown.clone();
+                                let (_, picked) = dir_field(
+                                    ui,
+                                    &p,
+                                    &mut shown,
+                                    ui.available_width(),
+                                    l(cjk, "点击选择下载目录", "Choose download folder"),
+                                );
+                                if picked {
+                                    if let Some(dir) = native_dir_pick() {
+                                        shown = dir;
+                                    }
+                                }
+                                if shown != original {
+                                    draft.download_dir = shown.trim().to_string();
+                                }
                             });
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(format!("{}: {}", l(cjk, "当前生效", "Effective"), effective.display())).size(12.0).color(p.tertiary));
                         }
                         SettingsSection::Download => {
                             form_row(ui, &p, 124.0, l(cjk, "默认连接数", "Connections"), |ui| {
-                                ui.add_sized(vec2(96.0, 32.0), egui::DragValue::new(&mut draft.connections).range(1..=64).speed(0.25));
-                                ui.add_space(10.0);
-                                ui.label(RichText::new(l(cjk, "新建任务时的并发 Range 请求数", "parallel Range requests per new task")).size(12.0).color(p.tertiary));
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                connection_slider(ui, &mut draft.connections, 150.0);
+                                ui.label(
+                                    RichText::new(draft.connections.to_string())
+                                        .size(13.0)
+                                        .color(p.text),
+                                );
                             });
                             ui.add_space(10.0);
                             form_row(ui, &p, 124.0, l(cjk, "同名文件", "If exists"), |ui| {
@@ -1822,15 +1860,15 @@ impl DownloadGui {
                         }
                         SettingsSection::Speed => {
                             form_row(ui, &p, 124.0, l(cjk, "省流", "Throttle"), |ui| {
-                                field(ui, &p, &mut draft.speed_throttle, 120.0, "512K", None, None);
+                                speed_k_field(ui, &p, &mut draft.speed_throttle, 112.0, "512", None);
                                 ui.add_space(10.0);
                                 ui.label(RichText::new(l(cjk, "左档：给其它应用让出带宽", "left position: free bandwidth for other apps")).size(12.0).color(p.tertiary));
                             });
                             ui.add_space(10.0);
                             form_row(ui, &p, 124.0, l(cjk, "智能", "Smart"), |ui| {
-                                field(ui, &p, &mut draft.max_speed, 120.0, l(cjk, "留空不限速", "empty = unlimited"), None, None);
+                                speed_k_field(ui, &p, &mut draft.max_speed, 112.0, "0", None);
                                 ui.add_space(10.0);
-                                ui.label(RichText::new(l(cjk, "中档：日常使用的全局限速", "middle position: the everyday global cap")).size(12.0).color(p.tertiary));
+                                ui.label(RichText::new(l(cjk, "中档：日常使用的全局限速，0 为不限速", "middle position: the everyday global cap, 0 = unlimited")).size(12.0).color(p.tertiary));
                             });
                             ui.add_space(10.0);
                             form_row(ui, &p, 124.0, l(cjk, "极速", "Turbo"), |ui| {
@@ -1845,12 +1883,6 @@ impl DownloadGui {
                             ));
                         }
                     }
-                    ui.add_space(10.0);
-                    caption(ui, &p, l(
-                        cjk,
-                        "不保存 GitHub token：凭据只在本次提交中使用，不会写入配置文件。",
-                        "No GitHub token is stored: credentials are used for this submission only.",
-                    ));
                     if let Some(e) = &self.settings_error {
                         ui.add_space(8.0);
                         ui.label(RichText::new(e.as_str()).size(12.0).color(p.red));
@@ -2623,6 +2655,176 @@ fn field(
         );
     }
     resp
+}
+
+/// Convert a stored speed spec into the KiB/s number shown in the UI.
+/// Old settings may hold `5M`, `500K` or a bare byte count; converting via
+/// `parse_speed` keeps the effective cap unchanged when the sheet is saved.
+fn speed_k_digits(stored: &str) -> String {
+    let s = stored.trim();
+    if s.is_empty()
+        || s == "0"
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("unlimited")
+    {
+        return String::new();
+    }
+    // Fast path for values we wrote ourselves: keep leading zeroes intact so
+    // the caret does not jump while the user is typing.
+    if let Some(n) = s.strip_suffix('k').or_else(|| s.strip_suffix('K')) {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return n.to_string();
+        }
+    }
+    match parse_speed(s) {
+        Ok(bps) if bps > 0 => (bps / 1024).to_string(),
+        _ => s.chars().filter(|c| c.is_ascii_digit()).collect(),
+    }
+}
+
+/// Numeric-only speed field with a fixed `k` (KiB/s) suffix. The backing
+/// string stays in the engine's `Nk` form; empty means unlimited.
+fn speed_k_field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    width: f32,
+    hint: &str,
+    id: Option<egui::Id>,
+) -> egui::Response {
+    let mut digits = speed_k_digits(buf);
+    if digits.len() > 7 {
+        digits.truncate(7);
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, p.field);
+    painter.rect_stroke(
+        rect,
+        8,
+        Stroke::new(1.0_f32, if hovered { p.secondary } else { p.field_stroke }),
+        egui::StrokeKind::Inside,
+    );
+    const UNIT_W: f32 = 16.0;
+    let resp = in_rect(ui, rect, Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(12.0);
+        let mut te = egui::TextEdit::singleline(&mut digits)
+            .frame(false)
+            .desired_width(width - 24.0 - UNIT_W)
+            .vertical_align(Align::Center)
+            .hint_text(RichText::new(hint).size(13.0).color(p.tertiary));
+        if let Some(id) = id {
+            te = te.id(id);
+        }
+        let edit = ui.add(te);
+        ui.label(RichText::new("k").size(13.0).color(p.secondary));
+        edit
+    });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            8,
+            Stroke::new(2.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    *buf = if digits.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}k", digits.trim())
+    };
+    resp
+}
+
+/// Preset connection counts. The slider picks one of these steps; no
+/// free-form number entry, so every value is known to be sane.
+const CONNECTION_STEPS: [usize; 10] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
+
+/// Discrete connection slider: one snap position per preset. Returns true
+/// when the value changed.
+fn connection_slider(ui: &mut egui::Ui, value: &mut usize, width: f32) -> bool {
+    let mut idx = CONNECTION_STEPS
+        .iter()
+        .position(|&v| v == *value)
+        .unwrap_or(CONNECTION_STEPS.len() / 2);
+    // One step per preset; dragging snaps to the next preset value.
+    ui.add_sized(
+        vec2(width, 22.0),
+        egui::Slider::new(&mut idx, 0..=CONNECTION_STEPS.len() - 1).show_value(false),
+    );
+    let next = CONNECTION_STEPS[idx];
+    if next != *value {
+        *value = next;
+        true
+    } else {
+        false
+    }
+}
+
+/// Read/write directory well: the folder glyph on the left is a button that
+/// opens the OS folder chooser. The text itself stays editable so a path can
+/// also be pasted. Returns (text response, picker clicked).
+fn dir_field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    width: f32,
+    pick_tooltip: &str,
+) -> (egui::Response, bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, p.field);
+    painter.rect_stroke(
+        rect,
+        8,
+        Stroke::new(1.0_f32, if hovered { p.secondary } else { p.field_stroke }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(rect.min + vec2(5.0, 4.0), vec2(28.0, 28.0));
+    let pick = ui.interact(
+        icon_rect,
+        egui::Id::new("download-dir-pick"),
+        Sense::click(),
+    );
+    if pick.hovered() {
+        painter.rect_filled(icon_rect, 6, alpha(p.text, if p.dark { 24 } else { 14 }));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    draw_icon(
+        painter,
+        Icon::Folder,
+        icon_rect.center(),
+        if pick.hovered() {
+            p.accent
+        } else {
+            p.secondary
+        },
+        p.field,
+    );
+    pick.clone().on_hover_text(pick_tooltip.to_owned());
+    let resp = in_rect(ui, rect, Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(38.0);
+        ui.add(
+            egui::TextEdit::singleline(buf)
+                .frame(false)
+                .desired_width(width - 50.0)
+                .vertical_align(Align::Center),
+        )
+    });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            8,
+            Stroke::new(2.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    (resp, pick.clicked())
 }
 
 /// Dialog shell shared by every sheet: dimmed backdrop (egui's Modal blocks
@@ -3592,8 +3794,43 @@ impl eframe::App for DownloadGui {
                 let g = geom(card);
 
                 if self.tasks.is_empty() {
-                    let r = drop_hint(ui, &p, cjk, card.shrink(18.0), files_hovering, true);
-                    if r.clicked() {
+                    // Clean empty state: no dashed drop-target outline. The
+                    // whole card is still a drop target (files_hovering tints
+                    // it) and a click focuses the quick URL field.
+                    in_rect(ui, card, Layout::top_down(Align::Min), |ui| {
+                        ui.add_space((card.height() - 176.0).max(24.0) * 0.38);
+                        ui.vertical_centered(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                            let ic = ir.center();
+                            let halo = alpha(p.accent, if files_hovering { 52 } else { 20 });
+                            ui.painter().circle_filled(ic, 28.0, halo);
+                            draw_icon(ui.painter(), Icon::Download, ic, p.secondary, halo);
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new(l(
+                                    cjk,
+                                    "把链接或文件拖到这里",
+                                    "Drop links or files here",
+                                ))
+                                .size(15.0)
+                                .color(p.text),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(l(
+                                    cjk,
+                                    "或在上方粘贴链接，回车开始下载",
+                                    "or paste a link above and press Enter",
+                                ))
+                                .size(12.5)
+                                .color(p.secondary),
+                            );
+                        });
+                    });
+                    if ui
+                        .interact(card, egui::Id::new("empty-card"), Sense::click())
+                        .clicked()
+                    {
                         ctx.memory_mut(|m| m.request_focus(egui::Id::new("quick-url")));
                     }
                     return;
@@ -3717,27 +3954,9 @@ impl eframe::App for DownloadGui {
                                     toggle = Some((t.task_id.clone(), action));
                                 }
                             }
-                            // Room left under the last row: a quiet reminder that
-                            // the window is a drop target, instead of a void.
+                            // Keep the list bottom anchored; no dashed hint box.
                             let top = ui.cursor().top();
-                            if vp.bottom() - top > 150.0 {
-                                let r = drop_hint(
-                                    ui,
-                                    &p,
-                                    cjk,
-                                    Rect::from_min_max(
-                                        pos2(vp.left() + 20.0, top + 10.0),
-                                        pos2(vp.right() - 20.0, vp.bottom() - 12.0),
-                                    ),
-                                    files_hovering,
-                                    false,
-                                );
-                                if r.clicked() {
-                                    ctx.memory_mut(|m| m.request_focus(egui::Id::new("quick-url")));
-                                }
-                            } else {
-                                ui.add_space((vp.bottom() - top - 12.0).max(0.0));
-                            }
+                            ui.add_space((vp.bottom() - top - 12.0).max(0.0));
                             self.handle_row_events(clicked, toggled, &visible);
                             if let Some(id) = remove {
                                 self.request_remove(RemoveTarget::One(id));
@@ -4359,101 +4578,6 @@ fn composer_field(
     )
 }
 
-/// Drop-target hint: a dashed well with an icon and a caption. `full` is the
-/// empty-list state that fills the whole card; otherwise it is the quiet
-/// reminder under the rows.
-fn drop_hint(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    cjk: bool,
-    rect: Rect,
-    files_hovering: bool,
-    full: bool,
-) -> egui::Response {
-    let resp = ui.interact(rect, egui::Id::new(("drop-hint", full)), Sense::click());
-    let hovered = resp.hovered() || files_hovering;
-    let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect, 12, alpha(p.accent, if p.dark { 30 } else { 16 }));
-    }
-    let dash_col = if hovered { p.accent } else { p.tertiary };
-    painter.add(egui::Shape::dashed_line(
-        &rounded_rect_points(rect, 12.0),
-        Stroke::new(1.5_f32, dash_col),
-        7.0,
-        5.0,
-    ));
-    let cy = rect.center().y;
-    let icon_c = pos2(rect.center().x, cy - (if full { 34.0 } else { 18.0 }));
-    painter.circle_filled(icon_c, 22.0, alpha(p.accent, if hovered { 46 } else { 18 }));
-    draw_icon(
-        painter,
-        Icon::Download,
-        icon_c,
-        if hovered { p.accent } else { p.secondary },
-        alpha(p.accent, 18),
-    );
-    let title = if full {
-        l(cjk, "把链接或文件拖到这里", "Drop links or files here")
-    } else {
-        l(
-            cjk,
-            "拖放链接或文件到这里，即可添加下载",
-            "Drop links or files here to add downloads",
-        )
-    };
-    let sub = if full {
-        Some(l(
-            cjk,
-            "或点这里，粘贴链接后回车",
-            "or click here, paste a link and press Enter",
-        ))
-    } else {
-        None
-    };
-    text_centered(
-        painter,
-        painter.layout_no_wrap(
-            title.to_owned(),
-            font(if full { 15.0 } else { 12.5 }),
-            if hovered { p.text } else { p.secondary },
-        ),
-        rect.center().x,
-        cy + (if full { 12.0 } else { 18.0 }),
-    );
-    if let Some(sub) = sub {
-        text_centered(
-            painter,
-            painter.layout_no_wrap(sub.to_owned(), font(12.5), p.secondary),
-            rect.center().x,
-            cy + 34.0,
-        );
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// A closed loop of points around a rounded rectangle, for dashed outlines.
-fn rounded_rect_points(r: Rect, cr: f32) -> Vec<Pos2> {
-    let n = 6;
-    let corners = [
-        (r.right() - cr, r.top() + cr, -90.0),
-        (r.right() - cr, r.bottom() - cr, 0.0),
-        (r.left() + cr, r.bottom() - cr, 90.0),
-        (r.left() + cr, r.top() + cr, 180.0),
-    ];
-    let mut pts = Vec::with_capacity(corners.len() * (n + 1));
-    for (cx, cy, a0) in corners {
-        for i in 0..=n {
-            let a = (a0 + 90.0 * i as f32 / n as f32).to_radians();
-            pts.push(pos2(cx + cr * a.cos(), cy + cr * a.sin()));
-        }
-    }
-    pts
-}
-
 /// Hand-drawn 4 px bar. `egui::ProgressBar` takes its trough colour from
 /// `visuals.extreme_bg_color`, which differs from the card and reads as a
 /// stray dash rather than a bar.
@@ -4558,29 +4682,42 @@ fn speed_control(
     })
 }
 
-/// Snail: a spiral shell, a low body arc, a head and two feelers.
+/// Snail: a spiral shell on the back, a low slug body, a head and two eye
+/// stalks. Shapes are filled where possible so it still reads at 14 px.
 fn draw_snail(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let st = Stroke::new(1.5_f32, col);
-    let shell = c + vec2(-2.0, -1.5);
-    painter.add(egui::Shape::ellipse_stroke(shell, vec2(9.2, 9.2), st));
-    painter.add(egui::Shape::ellipse_stroke(shell, vec2(4.2, 4.2), st));
-    painter.add(egui::Shape::line(
-        vec![
-            c + vec2(-5.0, 2.0),
-            c + vec2(-1.5, 4.2),
-            c + vec2(3.0, 4.2),
-            c + vec2(5.0, 1.8),
-        ],
-        st,
+    // Foot: a low oval tapering toward the tail.
+    painter.add(egui::Shape::ellipse_filled(
+        c + vec2(0.0, 3.2),
+        vec2(7.0, 2.6),
+        alpha(col, 170),
     ));
-    painter.add(egui::Shape::circle_filled(c + vec2(5.0, 0.8), 1.9, col));
-    let feeler = Stroke::new(1.2_f32, col);
+    // Head, slightly raised at the front.
+    painter.add(egui::Shape::circle_filled(c + vec2(5.0, 1.6), 2.4, col));
+    // Shell: a filled disc with a real spiral, not two plain rings.
+    let shell = c + vec2(-2.4, -1.8);
+    painter.add(egui::Shape::circle_filled(shell, 5.0, alpha(col, 70)));
+    painter.add(egui::Shape::circle_stroke(
+        shell,
+        5.0,
+        Stroke::new(1.3_f32, col),
+    ));
+    let mut spiral = Vec::with_capacity(23);
+    for i in 0..23 {
+        let t = (i as f32 / 22.0) * 2.3 * std::f32::consts::PI;
+        let r = 3.9 - 3.3 * (i as f32 / 22.0);
+        spiral.push(shell + vec2(r * t.cos(), r * t.sin()));
+    }
+    painter.add(egui::Shape::line(spiral, Stroke::new(1.2_f32, col)));
+    // Eye stalks, each ending in a small dot.
     for (base, tip) in [
-        (c + vec2(4.6, -0.6), c + vec2(4.0, -3.6)),
-        (c + vec2(5.6, -0.6), c + vec2(6.8, -3.2)),
+        (c + vec2(4.3, 0.2), c + vec2(3.7, -3.2)),
+        (c + vec2(5.9, 0.2), c + vec2(7.1, -2.8)),
     ] {
-        painter.add(egui::Shape::line(vec![base, tip], feeler));
-        painter.add(egui::Shape::circle_filled(tip, 1.0, col));
+        painter.add(egui::Shape::line(
+            vec![base, tip],
+            Stroke::new(1.3_f32, col),
+        ));
+        painter.add(egui::Shape::circle_filled(tip, 1.2, col));
     }
 }
 
@@ -4603,20 +4740,27 @@ fn draw_gauge(painter: &egui::Painter, c: Pos2, col: Color32) {
     painter.add(egui::Shape::hline(c.x - r..=c.x + r, c.y + 4.4, st));
 }
 
-/// Lightning bolt: a concave outline. `convex_polygon` cannot fill this shape,
-/// so a rounded 2 px stroke keeps the zigzag crisp at small sizes.
+/// Lightning bolt: a solid zigzag. A concave polygon cannot be fed to
+/// `convex_polygon`, so it is split into two overlapping triangles.
 fn draw_bolt(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let pts = vec![
-        c + vec2(1.5, -7.0),
-        c + vec2(-4.0, 0.5),
-        c + vec2(0.0, 0.5),
-        c + vec2(-2.0, 7.0),
-        c + vec2(4.5, -1.5),
-        c + vec2(0.5, -1.5),
-    ];
-    let mut closed = pts.clone();
-    closed.push(pts[0]);
-    painter.add(egui::Shape::line(closed, Stroke::new(1.9_f32, col)));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            c + vec2(2.0, -7.5),
+            c + vec2(-4.0, 0.5),
+            c + vec2(0.7, -1.3),
+        ],
+        col,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            c + vec2(-0.5, 0.5),
+            c + vec2(4.5, -1.5),
+            c + vec2(-2.0, 7.5),
+        ],
+        col,
+        Stroke::NONE,
+    ));
 }
 
 // -------------------------------------------------------------------- helpers
@@ -4661,6 +4805,47 @@ fn status_text(status: &TaskStatus, cjk: bool) -> &'static str {
         (TaskStatus::Error, false) => "Failed",
         (TaskStatus::Canceled, true) => "已取消",
         (TaskStatus::Canceled, false) => "Cancelled",
+    }
+}
+
+/// Open a native "choose a folder" dialog without adding a GUI dependency.
+/// Returns the chosen directory as a POSIX/Windows path, or None on cancel.
+fn native_dir_pick() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let out = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to activate",
+            "-e",
+            "set p to choose folder with prompt \"选择下载目录\"",
+            "-e",
+            "return POSIX path of p",
+        ])
+        .output();
+    #[cfg(target_os = "windows")]
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; if($d.ShowDialog() -eq 'OK'){$d.SelectedPath}",
+        ])
+        .output();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let out = std::process::Command::new("zenity")
+        .args(["--directory-selection", "--title=选择下载目录"])
+        .output();
+
+    match out {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                // macOS appends a trailing slash; drop it for a clean display.
+                Some(s.trim_end_matches('/').to_string())
+            }
+        }
+        _ => None,
     }
 }
 
