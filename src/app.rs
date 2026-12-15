@@ -10,6 +10,16 @@ pub struct App {
     engine: Arc<Engine>,
 }
 
+impl App {
+    /// Swap the live HTTP client (GUI settings sheet). The new client is built
+    /// first, so a bad proxy string returns an error while the old one keeps
+    /// working - and the caller can refuse to persist the bad value.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn reload_network(&self, opts: crate::engine::ClientOptions) -> anyhow::Result<()> {
+        self.engine.reload_network(opts)
+    }
+}
+
 /// How long an `active` task may leave its output file untouched before `wait`
 /// treats that status as a leftover from a dead process.
 ///
@@ -39,6 +49,12 @@ fn should_take_over(meta: &TaskMeta) -> bool {
 impl App {
     pub fn new(work_dir: std::path::PathBuf) -> Result<Self> {
         Ok(Self { engine: Arc::new(Engine::new(work_dir)?) })
+    }
+
+    /// App with explicit client options (the CLI's `--proxy` / `--insecure`
+    /// override the values stored in settings.json).
+    pub fn new_with(work_dir: std::path::PathBuf, opts: crate::engine::ClientOptions) -> Result<Self> {
+        Ok(Self { engine: Arc::new(Engine::with_options(work_dir, opts)?) })
     }
 
     pub async fn submit(

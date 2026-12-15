@@ -26,6 +26,7 @@ hauler 反过来假设调用方是 **AI agent**：stdout 只有 JSON，路径一
 - [接入 AI Agent：MCP 还是 Skill](#接入-ai-agentmcp-还是-skill)
 - [命令参考](#命令参考)
 - [场景覆盖](#场景覆盖)
+- [网络配置](#网络配置)
 - [可靠性模型：为什么 `complete` 可信](#可靠性模型为什么-complete-可信)
 - [性能说明：什么时候会快，什么时候不会](#性能说明什么时候会快什么时候不会)
 - [仓库模式 `hauler repo`](#仓库模式-hauler-repo)
@@ -261,7 +262,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | `download_cancel` | 取消任务（已下载内容保留） |
 | `download_diagnose` | 解释为什么慢、还有没有优化空间 |
 | `download_remove` | 删除任务记录（`ids`、`finished`、`delete_files`） |
-| `download_repo` | 逐文件下载 GitHub 仓库 |
+| `download_repo` | 下载 GitHub 仓库（归档快路径 + 逐文件回退） |
 
 ---
 
@@ -270,7 +271,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | 命令 | 说明 | 关键参数 |
 |---|---|---|
 | `submit` | 提交下载任务 | `--output`（必填）、`-c/--connections`、`--sha256`、`--bearer`、`-H/--header`、`--max-speed`、`--no-mirror`、`--mirror-auth`、`--start` |
-| `repo` | 逐文件下载 GitHub 仓库 | `--token`（或 `GITHUB_TOKEN`）、`-c`、`--max-speed`、`--ref`、`--subdir` |
+| `repo` | 下载 GitHub 仓库（先试归档，再逐文件） | `--token`（或 `GITHUB_TOKEN`）、`-c`、`--max-speed`、`--ref`、`--subdir`、`--no-archive` |
 | `start` | 开始或续传 | `<task_id>` |
 | `status` | 查询进度 | `<task_id>` |
 | `wait` | 等待完成 | `<task_id>`、`--timeout`（默认 3600 秒） |
@@ -282,6 +283,8 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | `install` | 注册到本机所有 agent | `--dry-run`、`--print`、`--uninstall`、`--download-dir`、`--bin-dir` |
 | `mcp` | 启动 MCP stdio 服务 | — |
 | `gui` | 启动图形界面（需 `--features gui` 构建） | — |
+
+全局参数对所有子命令生效：`--proxy <URL>`、`--insecure`、`--cacert <PEM>`、`--allow-html`；均可写成环境变量或落到 `settings.json`。
 
 全局参数：`--dir`（状态目录，同时是默认输出位置；等价于环境变量 `HAULER_DIR`）。
 
@@ -312,6 +315,40 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | 磁力 / `.torrent` | 需 `--features bt` 构建；未编译时给出明确的构建指令而不是静默失败 |
 | 多个进程同时写状态 | 状态文件按序列号合并而不是整体覆盖，见下文 |
 | 恶意路径（`repo` 模式） | 拒绝绝对路径、`..`、空名与 NUL，压缩包无法写到目标目录之外 |
+| 链接是页面而不是文件（`text/html`） | `submit` 直接拒绝并说明原因，不建任务、不写文件。`--allow-html` 才保存页面本身；`Content-Disposition: attachment` 的 HTML 视为文件照常下载 |
+| 206 的 `Content-Range` 与请求偏移不符 / 总长与任务不符 | 拒绝该响应并换源，绝不把错位的字节写进文件。206 缺 `Content-Range` 时只接受偏移 0 |
+| 续传时源返回 200（文件已变或不再支持 Range） | 支持 Range 的源上拒绝拼接并换源；完全不支持 Range 的源则按整文件从 0 重写 |
+| 单次 502/504/500/408 | 视为边缘节点的瞬时故障，退避重试，不再让整个任务失败；`submit` 的首次探测同样重试（3 次），不会在任务创建前被一个 502 直接终止。429/503 会遵守 `Retry-After`（探测封顶 10 s，分片封顶 30 s） |
+| 磁盘写满 / 只读卷 / 无写权限 | 立即报 `error`，不走 5 次重试，错误里带路径 |
+| 需要代理 / 自签证书 | `--proxy http://127.0.0.1:7890`（支持 socks5）、`HAULER_PROXY` 环境变量或 `settings.json` 的 `proxy`；TLS 默认同时信任内置根与系统证书库，`--cacert` 可追加私有 CA，`--insecure` 可跳过校验。`repo` 模式的 GitHub API 与 raw 文件走同一套配置 |
+| 响应被代理重新压缩（`Content-Encoding: gzip` 而请求的是 `identity`） | 直接报错并说明原因：Range 偏移指向的是压缩流，拼出来的文件不是用户要的文件。宁可失败，不写一个坏文件 |
+| `Retry-After` 是 HTTP 日期而不是秒数 | 两种形式都解析；日期已过期按"立即重试"，仍封顶 30 s |
+| 0 字节文件（`Content-Length: 0`） | 按已声明长度处理，`integrity` 为 `size`，不再误报 `unverified`；204/205 明确报"没有正文" |
+
+---
+
+## 网络配置
+
+代理和证书是传输层问题，三个入口共用同一份配置：
+
+```bash
+# 一次性：命令行最高优先
+hauler --proxy http://127.0.0.1:7890 submit "<url>" --output "<path>" --start
+hauler --proxy socks5://127.0.0.1:7891 submit "<url>" --output "<path>" --start
+hauler --cacert /path/to/corp-ca.pem submit "<url>" --output "<path>" --start
+
+# 环境变量（agent / CI 常用）
+export HAULER_PROXY=http://127.0.0.1:7890
+export HAULER_INSECURE=1            # 仅当代理 CA 不在系统钥匙串时
+export HAULER_CA_BUNDLE=/path/ca.pem
+
+# 持久化：$HAULER_DIR/settings.json（GUI 与 MCP 也读这里）
+{"proxy":"http://127.0.0.1:7890","insecure_tls":false,"ca_bundle":"","allow_html":false}
+```
+
+TLS 同时加载内置根证书与系统证书库（macOS 钥匙串 / Linux ca-certificates / Windows 证书存储）：公司代理或 Clash 类 MITM 的私有 CA 只要装进系统就生效，不必再关校验。需要额外私有 CA 又不想改系统信任时，用 `--cacert` 指向 PEM 文件；`--insecure` 是最后手段，启动时会打印警告。
+
+`NO_PROXY` 仍然生效：显式配置代理后，命中 `NO_PROXY` 的主机依旧直连（与 curl 的行为一致）。GUI 的「设置 → 通用」里可以直接填代理、切换证书校验、选择是否保存网页；保存后立刻重建 HTTP 客户端，不需要重启。
 
 ---
 
@@ -363,6 +400,13 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 加连接数、换镜像都没用 —— 这不是工具能解决的问题，任何下载器都一样。
 反过来，链路本身很快时单连接就能跑满，也就不需要加速。
 
+本机回环（256 MiB、APFS、三次取中位，2026-12-14）：分片改为独立文件句柄后，8 连接
+0.72 → 0.80 GB/s，16 连接 0.70 → 0.79 GB/s，32 连接 0.68 → 0.77 GB/s。这里已经是
+磁盘与协议栈的上限：再快 100 倍等于 80 GB/s，仍超过 SSD 与内存带宽；在链路上更不可能
+超过运营商给的速度。所以 hauler 的目标是逼近 `min(链路, 磁盘, CPU)`，不承诺脱离物理
+上限的倍数。单连接被站点限速时，能拿到的倍数上限约等于并发连接数（当前 64）；要 100×
+就得开 100 条以上连接，那是增加资源，也通常违反站点策略。
+
 `hauler diagnose <task_id>` 会直接告诉你任务卡在哪一侧，而不是让你猜：
 
 ```json
@@ -408,6 +452,16 @@ zip 在结构上给不了的三个能力：
 
 那个 **~17 KB/s 的单连接上限**解释了本机所有 GitHub 现象：`总吞吐 ≈ 连接数 × 17 KB/s`。
 所以在这类链路上 `-c` 应该往大了给（`-c 48` ~ `-c 64`），不要用 16。
+
+**多小文件时先试归档。** 逐文件路径的成本是「每文件一次往返」，文件越多越吃亏。文件数 ≥ 32 且总量
+≤ 512 MiB 时，`repo` 先拉一条 codeload `tar.gz`，边解压边对每个文件重算 git blob SHA-1（`sha1("blob <len>\0" + 内容)`），
+对得上才 `rename` 成真名，对不上或解压中断的文件留给逐文件路径补下；符号链接按 git 的存法还原（内容就是链接目标）。
+归档只省请求，校验一条都没少。
+
+单流并不总是更快：同一个 640 KiB 的 tarball 在同一会话里连续三次是 1.8 / 2.8 / 13.9 s，而 24 路逐文件稳定在 7 s 上下。
+所以归档带观察窗——2 s 内没拉到 128 KiB 就立刻放弃、且不重试，最多浪费 2 s。实测 231 文件 / 3.2 MiB
+（`BurntSushi/ripgrep`）：归档 4.23～9.87 s、网络 655 KB；逐文件 7.07～16.92 s、网络 3.34 MB，两路产物 `diff -rq` 完全一致。
+不需要它时用 `--no-archive`，或在 `settings.json` 写 `"repo_archive": false`（也可设 `HAULER_NO_ARCHIVE=1`）。
 
 `repo` 模式下 token 只发往 `api.github.com` 与 `raw.githubusercontent.com`（同一信任域），不经过任何第三方镜像。
 

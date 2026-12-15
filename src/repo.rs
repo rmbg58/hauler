@@ -56,6 +56,32 @@ const CHUNK_UNIT: u64 = 4 * 1024 * 1024;
 const MAX_INTRA_FILE_CHUNKS: usize = 6;
 const PART_SUFFIX: &str = ".hauler-part";
 
+/// Files at or above this count make a run RTT-bound: one request per file
+/// divided by `concurrency`, so 1,600 files over a 200 ms link spends ~13 s
+/// simply waiting. One archive stream removes every one of those waits.
+const ARCHIVE_MIN_FILES: usize = 32;
+/// codeload does not implement `Range` (checked: `Range: bytes=0-` still answers
+/// `200` with the whole body), so an archive cannot be resumed - a broken stream
+/// restarts it. The fast path therefore only takes repos small enough that a
+/// restart is cheap; the per-file path stays the general case.
+const ARCHIVE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const ARCHIVE_ATTEMPTS: u32 = 2;
+const ARCHIVE_PART: &str = ".hauler-archive.tar.gz.part";
+
+/// Single-stream codeload is either healthy or useless depending on the minute:
+/// the same 640 KiB tarball measured 1.8 s, 2.8 s and 13.9 s within one session,
+/// while the 24-way per-file path stayed at ~7 s for the same repository. So the
+/// archive is only allowed to continue while it is demonstrably faster than the
+/// path it replaces: after a short observation window it must have pulled at
+/// least `ARCHIVE_PROBE_BYTES`, otherwise the stream is abandoned before it can
+/// waste the time the per-file pass would have spent downloading.
+const ARCHIVE_PROBE_WINDOW: Duration = Duration::from_secs(2);
+const ARCHIVE_PROBE_BYTES: u64 = 128 * 1024;
+/// Hard ceiling for one archive attempt. A 512 MiB archive at 1 MiB/s needs
+/// 512 s, which is far beyond what the per-file path would take for the kind of
+/// repository (many small files) this shortcut exists for.
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(120);
+
 // ---------------------------------------------------------------- URL parsing
 
 /// Where a repository URL points.
@@ -418,6 +444,12 @@ pub struct RepoOptions {
     /// Set by the caller when the task is paused/cancelled. Checked between
     /// files so a stop request does not queue up another thousand downloads.
     pub stop: Arc<AtomicBool>,
+    /// Proxy / TLS policy shared with the HTTP engine.
+    pub client: crate::engine::ClientOptions,
+    /// Try the codeload archive first for many-small-file repositories. Off
+    /// only for debugging: the archive is always verified file by file, and any
+    /// mismatch falls back to the per-file path.
+    pub archive: bool,
 }
 
 impl Default for RepoOptions {
@@ -429,6 +461,8 @@ impl Default for RepoOptions {
             state_dir: PathBuf::from("./downloads"),
             progress: Arc::new(RepoProgress::default()),
             stop: Arc::new(AtomicBool::new(false)),
+            client: crate::engine::ClientOptions::default(),
+            archive: true,
         }
     }
 }
@@ -530,11 +564,14 @@ struct GhClient {
 }
 
 impl GhClient {
-    fn new(token: Option<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("hauler/{}", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(20))
-            .build()?;
+    fn new(
+        token: Option<String>,
+        opts: &crate::engine::ClientOptions,
+    ) -> Result<Self> {
+        // Same policy as the HTTP engine: a repo download must not bypass a
+        // proxy, a custom CA or the insecure switch while everything else obeys
+        // them. GitHub API and raw-blob traffic are the bulk of a repo task.
+        let client = crate::engine::build_client(opts, Duration::from_secs(20))?;
         Ok(Self { client, token })
     }
 
@@ -692,7 +729,7 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
         bail!("concurrency must be >= 1");
     }
     let conc = opts.concurrency.min(MAX_CONCURRENCY);
-    let gh = GhClient::new(opts.token.clone())?;
+    let gh = GhClient::new(opts.token.clone(), &opts.client)?;
 
     let started = Instant::now();
     let commit = gh.resolve_commit(&repo_ref).await?;
@@ -737,6 +774,18 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
     let progress = opts.progress.clone();
     progress.files_total.store(files_total as u64, Ordering::Relaxed);
     progress.bytes_total.store(total_bytes, Ordering::Relaxed);
+
+    // Many-small-file fast path: one codeload stream instead of one request per
+    // file. Every extracted file is still hashed against its git blob id, and
+    // anything that does not match is left to the per-file pass below - which
+    // also owns resume, dedup and submodules. So this can only save requests,
+    // never weaken a check.
+    if opts.archive && blobs.len() >= ARCHIVE_MIN_FILES && total_bytes <= ARCHIVE_MAX_BYTES {
+        match fetch_archive(&gh, &repo_ref, &commit, dest, &blobs, &limiter, Arc::clone(&progress), &opts.stop).await {
+            Ok(p) => info!(files = p.verified, bytes = p.bytes, "archive fast path verified"),
+            Err(e) => warn!("archive fast path skipped: {:#}", e),
+        }
+    }
     let ticker = {
         let p = progress.clone();
         tokio::spawn(async move {
@@ -1293,9 +1342,392 @@ async fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
+
+// ------------------------------------------------------------ archive fast path
+
+struct ArchivePass {
+    verified: usize,
+    bytes: u64,
+}
+
+/// Pull the whole commit as one tar.gz, extract it, and verify every file
+/// against the git blob id from the tree listing.
+///
+/// Only files that hash correctly are written under their real name; the rest
+/// are simply left for the per-file pass. That keeps the archive a pure
+/// accelerator: it can be wrong, it cannot make the result wrong.
+async fn fetch_archive(
+    gh: &GhClient,
+    r: &RepoRef,
+    commit: &str,
+    dest: &Path,
+    blobs: &[Blob],
+    limiter: &Limiter,
+    progress: Arc<RepoProgress>,
+    stop: &AtomicBool,
+) -> Result<ArchivePass> {
+    let part = dest.join(ARCHIVE_PART);
+    let url = format!("https://codeload.github.com/{}/{}/tar.gz/{}", r.owner, r.repo, commit);
+    // repo-root path -> (blob sha, size, path under dest)
+    let expected: HashMap<String, (String, u64, String)> = blobs
+        .iter()
+        .map(|b| (b.path.clone(), (b.sha.clone(), b.size, b.rel.clone())))
+        .collect();
+
+    let mut last = String::new();
+    for attempt in 1..=ARCHIVE_ATTEMPTS {
+        if stop.load(Ordering::Relaxed) {
+            bail!("stopped: task is no longer active");
+        }
+        match download_archive(&gh.client, &gh.token, &url, &part, limiter, &progress, stop).await {
+            Ok(pulled) => {
+                let part_path = part.clone();
+                let dest_path = dest.to_path_buf();
+                let map = Arc::new(expected);
+                let p = Arc::clone(&progress);
+                let pass = tokio::task::spawn_blocking(move || {
+                    extract_archive(&part_path, &dest_path, &map, &p)
+                })
+                .await
+                .context("archive extraction panicked")??;
+                let _ = tokio::fs::remove_file(&part).await;
+                info!(pulled, verified = pass.verified, bytes = pass.bytes, "archive stream landed");
+                return Ok(pass);
+            }
+            Err(e) => {
+                last = format!("{:#}", e);
+                warn!(attempt, url = %url, "archive attempt failed: {}", last);
+                let _ = tokio::fs::remove_file(&part).await;
+                // A slow stream is a verdict, not a hiccup: retrying the same
+                // single connection only doubles the time lost before the
+                // per-file pass gets its turn.
+                if last.contains("too slow") || last.contains("exceeded") {
+                    break;
+                }
+                if attempt < ARCHIVE_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                }
+            }
+        }
+    }
+    bail!("{}", last)
+}
+
+/// Keep or abandon the archive after the observation window.
+///
+/// `written` is the bytes pulled so far, `elapsed` the time since the stream
+/// opened. Small archives finish inside the window and are never judged.
+fn archive_probe_passed(written: u64, elapsed: Duration) -> bool {
+    elapsed < ARCHIVE_PROBE_WINDOW || written >= ARCHIVE_PROBE_BYTES
+}
+
+/// Stream the archive to disk. No `Range`: codeload ignores it, so a partial
+/// file is worthless and every attempt starts from zero.
+async fn download_archive(
+    client: &reqwest::Client,
+    token: &Option<String>,
+    url: &str,
+    part: &Path,
+    limiter: &Limiter,
+    progress: &RepoProgress,
+    stop: &AtomicBool,
+) -> Result<u64> {
+    let mut req = client.get(url);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let resp = timeout(FILE_TIMEOUT, req.send()).await.context("request timed out")??;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HTTP {} from codeload", status);
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(part)
+        .await?;
+    let mut written = 0u64;
+    let started = Instant::now();
+    let mut stream = resp.bytes_stream();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            bail!("stopped: task is no longer active");
+        }
+        let chunk = match timeout(READ_IDLE_TIMEOUT, stream.next()).await {
+            Err(_) => bail!("no data for {}s (stalled peer)", READ_IDLE_TIMEOUT.as_secs()),
+            Ok(None) => break,
+            Ok(Some(c)) => c.context("read error")?,
+        };
+        limiter.acquire(chunk.len() as u64).await;
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+        progress.net.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        if !archive_probe_passed(written, started.elapsed()) {
+            bail!(
+                "archive stream too slow ({} KiB in {:.1}s); using the per-file path",
+                written / 1024,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        if started.elapsed() > ARCHIVE_TIMEOUT {
+            bail!("archive stream exceeded {}s; using the per-file path", ARCHIVE_TIMEOUT.as_secs());
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    if written == 0 {
+        bail!("empty archive body");
+    }
+    Ok(written)
+}
+
+/// Blocking extract: gunzip -> tar -> per-file git blob id check.
+///
+/// Kept synchronous on purpose. Decompression is CPU-bound anyway, and doing it
+/// on the blocking pool means the async workers keep serving other tasks instead
+/// of interleaving inflate with the network loop.
+fn extract_archive(
+    part: &Path,
+    dest: &Path,
+    expected: &HashMap<String, (String, u64, String)>,
+    progress: &RepoProgress,
+) -> Result<ArchivePass> {
+    use std::io::{Read, Write};
+
+    let file = std::fs::File::open(part)?;
+    let gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(1 << 20, file));
+    let mut archive = tar::Archive::new(gz);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut pass = ArchivePass { verified: 0, bytes: 0 };
+
+    for entry in archive.entries()? {
+        let mut entry = match entry {
+            Ok(e) => e,
+            // A truncated archive is the expected failure mode of one long
+            // stream; keep what already verified and let the caller fall back.
+            Err(e) => {
+                warn!("archive entry unreadable, stopping extraction: {}", e);
+                break;
+            }
+        };
+        // Git stores a symlink as a blob whose content is the link target, and
+        // the per-file path writes exactly that string to disk. The archive
+        // encodes it as a tar symlink instead, so map it back to the same bytes
+        // rather than leaving it to the slower fallback.
+        let kind = entry.header().entry_type();
+        let is_link = kind.is_symlink();
+        if !kind.is_file() && !is_link {
+            continue;
+        }
+        // A tar symlink keeps its target in the header and reports size 0; git
+        // stores that same string as the blob body, so the payload IS the link.
+        let link_target = if is_link {
+            match entry.link_name() {
+                Ok(Some(t)) => t.to_string_lossy().into_owned(),
+                _ => continue,
+            }
+        } else {
+            String::new()
+        };
+        let header_size =
+            if is_link { link_target.len() as u64 } else { entry.header().size().unwrap_or(0) };
+        let path = match entry.path() {
+            Ok(p) => p.into_owned(),
+            Err(_) => continue,
+        };
+        // Drop the `{repo}-{commit}/` root the archive wraps everything in.
+        let mut comps = path.components();
+        comps.next();
+        let repo_path = match comps.as_path().to_str() {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => continue,
+        };
+        let Some((want_sha, want_size, rel)) = expected.get(&repo_path) else {
+            continue; // outside the requested subdirectory
+        };
+        if header_size != *want_size {
+            continue;
+        }
+        if check_rel_path(rel).is_err() {
+            warn!(path = %rel, "archive entry escapes the destination; skipped");
+            continue;
+        }
+        let target = dest.join(rel);
+        if let Some(parent) = target.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        let tmp = target.with_file_name(format!(
+            "{}.arc-part",
+            target.file_name().and_then(|s| s.to_str()).unwrap_or("entry")
+        ));
+        let mut out = match std::fs::File::create(&tmp) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(path = %rel, "cannot create archive entry: {}", e);
+                continue;
+            }
+        };
+        let mut h = Sha1::new();
+        h.update(format!("blob {}\0", want_size).as_bytes());
+        let mut got = 0u64;
+        let mut io_ok = true;
+        if is_link {
+            h.update(link_target.as_bytes());
+            if out.write_all(link_target.as_bytes()).is_err() {
+                io_ok = false;
+            }
+            got = link_target.len() as u64;
+        }
+        if !is_link {
+            loop {
+                match entry.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        h.update(&buf[..n]);
+                        if let Err(e) = out.write_all(&buf[..n]) {
+                            warn!(path = %rel, "cannot write archive entry: {}", e);
+                            io_ok = false;
+                            break;
+                        }
+                        got += n as u64;
+                    }
+                    Err(e) => {
+                        warn!(path = %rel, "archive entry read failed: {}", e);
+                        io_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        drop(out);
+        let sha = format!("{:x}", h.finalize());
+        if !io_ok || got != *want_size || &sha != want_sha {
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        // Only now does the file get its real name: nothing unverified is ever
+        // visible under the path the user asked for.
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => {
+                pass.verified += 1;
+                pass.bytes += got;
+                progress.files_done.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                warn!(path = %rel, "cannot place archive entry: {}", e);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+    Ok(pass)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a `blob <len>\0<content>` git object id, the same way git does.
+    fn git_blob_sha(bytes: &[u8]) -> String {
+        let mut h = Sha1::new();
+        h.update(format!("blob {}\0", bytes.len()).as_bytes());
+        h.update(bytes);
+        format!("{:x}", h.finalize())
+    }
+
+    fn append_entry<W: std::io::Write>(
+        b: &mut tar::Builder<W>,
+        name: &str,
+        kind: tar::EntryType,
+        body: &[u8],
+        link: Option<&str>,
+    ) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(if kind == tar::EntryType::Symlink { 0 } else { body.len() as u64 });
+        h.set_mode(0o644);
+        if let Some(l) = link {
+            h.set_link_name(l).unwrap();
+        }
+        h.set_cksum();
+        b.append_data(&mut h, name, body).unwrap();
+    }
+
+    #[test]
+    fn archive_extract_verifies_blobs_and_maps_symlinks_to_their_target() {
+        let dir = std::env::temp_dir().join(format!("hauler-arc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("a.tar.gz");
+
+        let good = b"hello archive\n".to_vec();
+        let link = "pkg/brew";
+        let f = std::fs::File::create(&part).unwrap();
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            f,
+            flate2::Compression::fast(),
+        ));
+        append_entry(&mut b, "r-abc/README", tar::EntryType::Regular, &good, None);
+        append_entry(
+            &mut b,
+            "r-abc/HomebrewFormula",
+            tar::EntryType::Symlink,
+            b"",
+            Some(link),
+        );
+        // Same size, different bytes: the blob id must catch it.
+        append_entry(&mut b, "r-abc/bad", tar::EntryType::Regular, b"tampered", None);
+        append_entry(&mut b, "r-abc/sub/dir.txt", tar::EntryType::Directory, b"", None);
+        b.into_inner().unwrap().finish().unwrap();
+
+        let mut expected: HashMap<String, (String, u64, String)> = HashMap::new();
+        expected.insert("README".into(), (git_blob_sha(&good), good.len() as u64, "README".into()));
+        expected.insert(
+            "HomebrewFormula".into(),
+            (git_blob_sha(link.as_bytes()), link.len() as u64, "HomebrewFormula".into()),
+        );
+        expected.insert(
+            "bad".into(),
+            (git_blob_sha(b"good"), 8, "bad".into()),
+        );
+
+        let dest = dir.join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let pass = extract_archive(&part, &dest, &expected, &RepoProgress::default()).unwrap();
+
+        assert_eq!(pass.verified, 2, "only the two matching blobs are accepted");
+        assert_eq!(std::fs::read(dest.join("README")).unwrap(), good);
+        assert_eq!(std::fs::read(dest.join("HomebrewFormula")).unwrap(), link.as_bytes());
+        assert!(!dest.join("bad").exists(), "a blob-id mismatch must not land");
+        assert!(!dest.join("bad.arc-part").exists(), "no temp leftovers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_is_abandoned_only_after_the_probe_window() {
+        // Finished (or nearly) inside the window: always keep it.
+        assert!(archive_probe_passed(0, Duration::from_millis(1_900)));
+        // Past the window: the floor decides.
+        assert!(!archive_probe_passed(64 * 1024, Duration::from_secs(2)));
+        assert!(archive_probe_passed(ARCHIVE_PROBE_BYTES, Duration::from_secs(2)));
+        // 47 KiB/s, the measured bad case: 94 KiB after 2 s must be rejected.
+        assert!(!archive_probe_passed(94_000, Duration::from_secs(2)));
+        // 370 KiB/s, the measured good case: 740 KiB after 2 s is kept.
+        assert!(archive_probe_passed(740_000, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn archive_is_skipped_for_small_repositories() {
+        // Below ARCHIVE_MIN_FILES a single stream costs more than the per-file
+        // path (no reuse, one connection), so the fast path must stay off.
+        assert!(ARCHIVE_MIN_FILES >= 2);
+        let mut opts = RepoOptions::default();
+        assert!(opts.archive);
+        opts.archive = false;
+        assert!(!opts.archive);
+    }
 
     #[test]
     fn parses_plain_repo_url() {

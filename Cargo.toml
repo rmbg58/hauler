@@ -1,6 +1,6 @@
 [package]
 name = "hauler"
-version = "0.2.10"
+version = "0.2.13"
 edition = "2021"
 description = "Agent-native high-performance downloader: pure Rust, MCP stdio + CLI, multi-connection Range download with mirror routing"
 license = "MIT"
@@ -15,13 +15,24 @@ path = "src/main.rs"
 bytes = "1"
 
 # async runtime
+httpdate = "1"
+# Repo archive fast path: codeload serves one tar.gz stream, which replaces one
+# request per file on high-latency links. Pure-Rust inflate, no C toolchain.
+flate2 = "1"
+tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync", "net", "signal"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 futures = "0.3"
 
-# HTTP client: rustls for a pure-Rust TLS (no OpenSSL dependency)
-# No gzip/brotli: Range downloads must preserve exact bytes (no transparent decompression)
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "json"] }
+# HTTP client: rustls for a pure-Rust TLS (no OpenSSL dependency).
+# No gzip/brotli: Range downloads must preserve exact bytes (no transparent decompression).
+# `rustls-tls-native-roots` adds the OS trust store on top of the bundled roots: a
+# corporate proxy or a Clash-style MITM presents a certificate signed by a CA that
+# only exists in the keychain, and with the bundled roots alone every request fails
+# the handshake. `socks` lets `--proxy socks5://…` work for users behind one.
+reqwest = { version = "0.12", default-features = false, features = [
+    "stream", "rustls-tls", "rustls-tls-native-roots", "socks", "json",
+] }
 
 # serialization
 serde = { version = "1", features = ["derive"] }

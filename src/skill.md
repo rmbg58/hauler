@@ -90,6 +90,24 @@ re-downloading from zero.
   `<download dir>/settings.json` (the state dir when unset), not the process cwd.
   Prefer absolute paths anyway. The same settings file supplies default connection
   count and speed cap to all three entry points; no token is stored there.
+- A page URL is refused, not saved: `submit` fails with "returns an HTML page"
+  when the response is `text/html` and is not an attachment. Do not retry it and
+  do not lower the guard unless the user explicitly wants the page itself
+  (`--allow-html`). Resolve the direct file URL first.
+- A proxy can be supplied with `--proxy http://127.0.0.1:7890` (http/https/socks5)
+  or `HAULER_PROXY`; it applies to HTTP tasks and to `repo` tasks alike. `NO_PROXY`
+  is still honoured for hosts that should go direct.
+- Prefer `--cacert /path/ca.pem` (or `HAULER_CA_BUNDLE`) when a MITM proxy's CA
+  is not in the system store. `--insecure` is the last resort and warns on start.
+- A response with `Content-Encoding` other than `identity` is refused: range
+  offsets would describe compressed bytes, so no file could be assembled. Do not
+  work around it; fix the proxy/origin that re-encodes the body.
 - Remove finished records after reading them, so a long-lived workspace does not
   accumulate thousands of entries. `remove` refuses a task that is still
   running — `cancel` it first.
+- Repository downloads try a codeload `tar.gz` first when the tree has 32+ files
+  and fits 512 MiB, verifying every extracted file against its git blob id. The
+  stream is abandoned if it cannot pull 128 KiB in 2 s, and any file that fails
+  its hash is fetched the normal per-file way. Pass `--no-archive` (or set
+  `repo_archive: false` / `HAULER_NO_ARCHIVE=1`) only when a proxy corrupts
+  long-lived streams - the archive can save requests, never skip a check.

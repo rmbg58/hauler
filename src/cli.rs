@@ -15,6 +15,25 @@ pub struct Cli {
     #[arg(long, env = "HAULER_DIR", default_value = "./downloads")]
     pub dir: String,
 
+    /// Proxy for every request: http://127.0.0.1:7890, https://…, socks5://…
+    /// Overrides `proxy` in settings.json. Without it, HTTP(S)_PROXY is used.
+    #[arg(long, global = true)]
+    pub proxy: Option<String>,
+
+    /// Skip TLS certificate verification (MITM proxies with an untrusted CA,
+    /// self-signed LAN endpoints). Equivalent to `insecure_tls` in settings.
+    #[arg(long, global = true)]
+    pub insecure: bool,
+
+    /// Save a `text/html` response instead of refusing it. A page URL is not a
+    /// file; this is the escape hatch for people who really want the page.
+    #[arg(long = "allow-html", global = true)]
+    pub allow_html: bool,
+
+    /// Extra PEM bundle of root certificates (private CA not in the system store)
+    #[arg(long = "cacert", global = true, value_name = "PEM")]
+    pub cacert: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -75,6 +94,9 @@ pub enum Commands {
         /// Override the subdirectory taken from the URL
         #[arg(long)]
         subdir: Option<String>,
+        /// Skip the codeload archive fast path (one request per file)
+        #[arg(long = "no-archive")]
+        no_archive: bool,
     },
     /// Start or resume a task
     Start {
@@ -160,8 +182,31 @@ pub enum Commands {
 }
 
 impl Cli {
+    /// Settings first, explicit flags last: a command-line `--proxy` must beat
+    /// a value someone else wrote into the shared settings file.
+    fn client_options(&self, work_dir: &Path) -> crate::engine::ClientOptions {
+        let mut opts = crate::engine::ClientOptions::from_settings(work_dir);
+        if let Some(p) = self.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            opts.proxy = Some(p.to_string());
+        }
+        if self.insecure {
+            opts.insecure_tls = true;
+        }
+        if self.allow_html {
+            opts.allow_html = true;
+        }
+        if let Some(p) = self.cacert.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            opts.ca_bundle = Some(PathBuf::from(p));
+        }
+        opts
+    }
+
     pub async fn run(self) -> Result<()> {
         let work_dir = std::path::PathBuf::from(&self.dir);
+        // Resolve the network policy once, before the match: every branch that
+        // builds a transfer (task engine, repo driver) shares it, and computing
+        // it after a pattern has moved `self` would not compile.
+        let client_options = self.client_options(&work_dir);
 
         // `install` is pure setup: no engine, no task state, no download directory.
         // Dispatch it before App::new so `hauler install` cannot leave a stray
@@ -250,7 +295,7 @@ impl Cli {
             return Ok(());
         }
 
-        let app = App::new(work_dir.clone())?;
+        let app = App::new_with(work_dir.clone(), self.client_options(&work_dir))?;
 
         match self.command {
             Commands::Install { .. } => {
@@ -294,7 +339,7 @@ impl Cli {
                     println!("{}", serde_json::to_string(&r)?);
                 }
             }
-            Commands::Repo { url, dir, connections, token, max_speed, git_ref, subdir } => {
+            Commands::Repo { url, dir, connections, token, max_speed, git_ref, subdir, no_archive } => {
                 let mut repo_ref = repo::parse_github_url(&url)?;
                 if let Some(r) = git_ref {
                     repo_ref.git_ref = Some(r);
@@ -317,6 +362,8 @@ impl Cli {
                         token,
                         max_speed: cap,
                         state_dir: work_dir.clone(),
+                        client: client_options.clone(),
+                        archive: !no_archive,
                         ..Default::default()
                     },
                 )

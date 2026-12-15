@@ -48,6 +48,10 @@ pub async fn start(engine: &Engine, id: &str) -> Result<TaskMeta> {
         state_dir: engine.work_dir().join(".repo-state"),
         progress: progress.clone(),
         stop: stop.clone(),
+        // A repository task started through submit/start must obey the same
+        // proxy and TLS policy as any other download in this process.
+        client: engine.client_options(),
+        archive: engine.repo_archive(),
     };
 
     let ticker = {

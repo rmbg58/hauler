@@ -13,7 +13,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{File, OpenOptions};
@@ -71,10 +71,165 @@ const MAX_WRITE_PIECE: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 struct SourceInfo {
     total: u64,
+    /// The server declared a length up front (`Content-Length` or a concrete
+    /// `Content-Range` total). An empty file therefore counts as "known: 0",
+    /// which is different from a close-delimited stream of unknown length.
+    length_known: bool,
     supports_range: bool,
     etag: Option<String>,
     last_modified: Option<String>,
     latency: Duration,
+    /// Lowercased media type without parameters, e.g. `text/html`.
+    content_type: Option<String>,
+    /// `Content-Disposition: attachment` means the server itself calls this a
+    /// file, so an `text/html` body with it is a deliberate download.
+    attachment: bool,
+}
+
+impl SourceInfo {
+    /// A page, not a file. Served with `text/html` and not marked as an
+    /// attachment: this is what a video/watch/share link returns, and saving it
+    /// as the requested file would report success on something the caller cannot
+    /// open. hauler transfers bytes; it does not parse pages.
+    fn is_html_page(&self) -> bool {
+        matches!(self.content_type.as_deref(), Some("text/html" | "application/xhtml+xml"))
+            && !self.attachment
+    }
+}
+
+/// Network-layer options every request shares. Built from `settings.json`, then
+/// overridden by the CLI flags / environment so a single command can point
+/// hauler at a proxy without editing the shared file.
+#[derive(Debug, Clone, Default)]
+pub struct ClientOptions {
+    /// `http://127.0.0.1:7890`, `https://…`, `socks5://…`; empty = no explicit
+    /// proxy (reqwest still honours HTTP(S)_PROXY from the environment).
+    pub proxy: Option<String>,
+    /// Skip certificate verification. For a MITM proxy whose CA is not trusted
+    /// and for self-signed endpoints on a LAN.
+    pub insecure_tls: bool,
+    /// Save `text/html` bodies instead of rejecting them.
+    pub allow_html: bool,
+    /// Extra PEM bundle of root certificates. For a private CA that is not in
+    /// the system store and that `--insecure` would be too blunt for.
+    pub ca_bundle: Option<PathBuf>,
+}
+
+impl ClientOptions {
+    /// Settings first, environment second: `HAULER_PROXY`, `HAULER_INSECURE=1`
+    /// and `HAULER_ALLOW_HTML=1` let an agent or CI override a shared file.
+    pub fn from_settings(work_dir: &Path) -> Self {
+        let s = crate::settings::load(work_dir);
+        let mut o = ClientOptions {
+            proxy: if s.proxy.trim().is_empty() { None } else { Some(s.proxy.trim().to_string()) },
+            insecure_tls: s.insecure_tls,
+            allow_html: s.allow_html,
+            ca_bundle: if s.ca_bundle.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(s.ca_bundle.trim()))
+            },
+        };
+        if let Ok(p) = std::env::var("HAULER_PROXY") {
+            let p = p.trim().to_string();
+            if !p.is_empty() {
+                o.proxy = Some(p);
+            }
+        }
+        if let Ok(p) = std::env::var("HAULER_CA_BUNDLE") {
+            let p = p.trim().to_string();
+            if !p.is_empty() {
+                o.ca_bundle = Some(PathBuf::from(p));
+            }
+        }
+        if truthy_env("HAULER_INSECURE") {
+            o.insecure_tls = true;
+        }
+        if truthy_env("HAULER_ALLOW_HTML") {
+            o.allow_html = true;
+        }
+        o
+    }
+}
+
+/// One client construction path for the HTTP engine and the GitHub repository
+/// transport. Both must obey the same proxy / TLS settings; a repo download
+/// that silently bypassed the proxy was a real hole (its API and blob requests
+/// went direct while everything else went through `--proxy`).
+pub(crate) fn build_client(opts: &ClientOptions, connect: Duration) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("hauler/{}", env!("CARGO_PKG_VERSION")))
+        // HTTP/1.1 only: each Range request gets its own TCP connection.
+        // HTTP/2 multiplexes streams on one connection; servers/proxies often
+        // RST_STREAM (PROTOCOL_ERROR) when many concurrent Range streams share it.
+        .http1_only()
+        .connect_timeout(connect);
+    if let Some(proxy) = opts.proxy.as_deref() {
+        // `Proxy::all` covers http, https and socks5 URLs; an unusable proxy
+        // string must fail at construction, not on the first request.
+        // NO_PROXY keeps working even with an explicit proxy, matching curl.
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy)
+                .with_context(|| format!("invalid proxy URL: {}", proxy))?
+                .no_proxy(reqwest::NoProxy::from_env()),
+        );
+    }
+    if let Some(path) = opts.ca_bundle.as_deref() {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("cannot read CA bundle {}", path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("no certificate found in CA bundle {}", path.display()))?;
+        info!(path = %path.display(), certs = certs.len(), "custom root certificates loaded");
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    if opts.insecure_tls {
+        warn!("TLS certificate verification is disabled (--insecure)");
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().context("cannot build the HTTP client")
+}
+
+fn truthy_env(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+    )
+}
+
+/// An IO error the transfer must not retry: the disk is full, the volume is
+/// read-only, or the process lost write permission. Five retries with backoff
+/// only delay the report the caller needs immediately.
+#[derive(Debug)]
+struct PermanentIo(String);
+
+impl std::fmt::Display for PermanentIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PermanentIo {}
+
+fn permanent_io(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::QuotaExceeded
+            | std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::FileTooLarge
+    ) || matches!(e.raw_os_error(), Some(28) | Some(69) | Some(30) | Some(13))
+}
+
+/// Turn a write failure into either a retryable error or `PermanentIo`.
+fn write_error(what: &str, e: std::io::Error) -> anyhow::Error {
+    if permanent_io(&e) {
+        anyhow::Error::new(PermanentIo(format!("{}: {}", what, e)))
+    } else {
+        anyhow!("{}: {}", what, e)
+    }
 }
 
 /// Responses already opened by `submit`, per task id: the URL the response
@@ -83,7 +238,12 @@ type PrimedResponses = HashMap<String, (String, tokio::time::Instant, reqwest::R
 
 #[derive(Clone)]
 pub struct Engine {
-    client: reqwest::Client,
+    /// Swappable so a GUI settings change (proxy, TLS, page policy) takes effect
+    /// without restarting the process or losing the task list.
+    client: Arc<std::sync::RwLock<reqwest::Client>>,
+    /// The options the client was built from. `submit` reads `allow_html`;
+    /// `diagnose` reports the proxy so a "why is it slow" answer is actionable.
+    opts: Arc<std::sync::RwLock<ClientOptions>>,
     work_dir: PathBuf,
     state: Arc<Mutex<Vec<TaskMeta>>>,
     /// What the state file looked like the last time this process read it or
@@ -100,6 +260,10 @@ pub struct Engine {
     /// Lower bound for the stall timer. Tests shorten it so a stalled peer is
     /// detected in milliseconds instead of seconds.
     stall_floor: Duration,
+    /// Whether repository downloads may try the codeload archive fast path.
+    /// A setting rather than a constant so a user whose proxy breaks long
+    /// streams can turn it off without downgrading the binary.
+    repo_archive: Arc<AtomicBool>,
     /// Process-wide speed override for the GUI slider. `-1` = no override,
     /// `0` = unlimited, `>0` = aggregate bytes/sec. Cloned engines share it,
     /// so changing the slider retunes every running chunk in this process.
@@ -146,28 +310,70 @@ struct Live {
 }
 
 impl Engine {
+    /// Engine with the options stored in `settings.json` plus environment overrides.
     pub fn new(work_dir: PathBuf) -> Result<Self> {
+        let opts = ClientOptions::from_settings(&work_dir);
+        Self::with_options(work_dir, opts)
+    }
+
+    /// Engine with explicit network options (CLI flags win over settings).
+    pub fn with_options(work_dir: PathBuf, opts: ClientOptions) -> Result<Self> {
         std::fs::create_dir_all(&work_dir)?;
-        let client = reqwest::Client::builder()
-            .user_agent(format!("hauler/{}", env!("CARGO_PKG_VERSION")))
-            // HTTP/1.1 only: each Range request gets its own TCP connection.
-            // HTTP/2 multiplexes streams on one connection; servers/proxies often
-            // RST_STREAM (PROTOCOL_ERROR) when many concurrent Range streams share it.
-            .http1_only()
-            .connect_timeout(Duration::from_secs(15))
-            .build()?;
+        let client = build_client(&opts, Duration::from_secs(15))?;
         let state = Arc::new(Mutex::new(Self::load_state(&work_dir)));
         let stamp = StateStamp::of(&Self::state_path(&work_dir));
+        let repo_archive = crate::settings::repo_archive_enabled(&work_dir);
         Ok(Self {
-            client,
+            client: Arc::new(std::sync::RwLock::new(client)),
+            opts: Arc::new(std::sync::RwLock::new(opts)),
             work_dir,
             state,
             disk: Arc::new(std::sync::Mutex::new(stamp)),
             live: Arc::new(std::sync::Mutex::new(Live::default())),
             primed: Arc::new(Mutex::new(HashMap::new())),
+            repo_archive: Arc::new(AtomicBool::new(repo_archive)),
             stall_floor: STALL_FLOOR,
             speed_override: Arc::new(AtomicI64::new(-1)),
         })
+    }
+
+    /// Archive fast path for repo tasks, as configured at startup.
+    pub(crate) fn repo_archive(&self) -> bool {
+        self.repo_archive.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)] // exposed for the GUI/tests; the CLI passes the flag directly
+    pub(crate) fn set_repo_archive(&self, on: bool) {
+        self.repo_archive.store(on, Ordering::Relaxed);
+    }
+
+    /// The network options this engine was built with. The repository transport
+    /// clones them so its GitHub requests obey the same proxy / TLS policy.
+    pub(crate) fn client_options(&self) -> ClientOptions {
+        self.opts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// A cheap handle to the current client (`reqwest::Client` is reference
+    /// counted internally). Reading the lock per request keeps a settings change
+    /// from needing a process restart.
+    fn http(&self) -> reqwest::Client {
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Swap proxy / TLS / page policy at runtime. The new client is built first,
+    /// so a bad proxy string leaves the old one working instead of taking the
+    /// whole GUI offline.
+    pub fn reload_network(&self, opts: ClientOptions) -> Result<()> {
+        let client = build_client(&opts, Duration::from_secs(15))?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
+        *self.opts.write().unwrap_or_else(|e| e.into_inner()) = opts;
+        Ok(())
     }
 
     /// Set (or clear with `-1`) the process-wide speed cap. Takes effect on the
@@ -629,14 +835,77 @@ impl Engine {
         self.persist().await
     }
 
-    /// Total size from a `Content-Range` header.
+    /// Status codes worth another attempt on this task. 403 stays in the list
+    /// because a mirror/CDN often answers 403 to a burst and accepts the retry;
+    /// a real auth failure simply fails on every candidate and is reported.
+    fn is_transient_status(status: reqwest::StatusCode) -> bool {
+        matches!(
+            status,
+            reqwest::StatusCode::REQUEST_TIMEOUT
+                | reqwest::StatusCode::TOO_EARLY
+                | reqwest::StatusCode::TOO_MANY_REQUESTS
+                | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                | reqwest::StatusCode::BAD_GATEWAY
+                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                | reqwest::StatusCode::GATEWAY_TIMEOUT
+                | reqwest::StatusCode::FORBIDDEN
+        )
+    }
+
+    /// `Retry-After`, either delta-seconds or an HTTP-date (RFC 7231 allows
+    /// both; Cloudflare and some CDNs send the date form). A date already in the
+    /// past means "retry now", not "ignore the header".
+    fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+        let value = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?
+            .trim();
+        if let Ok(secs) = value.parse::<u64>() {
+            return Some(Duration::from_secs(secs));
+        }
+        let at = httpdate::parse_http_date(value).ok()?;
+        Some(at.duration_since(std::time::SystemTime::now()).unwrap_or_default())
+    }
+
+    /// `Some("gzip")` when the server compressed the body anyway. We ask for
+    /// `identity`, so a non-identity encoding means a proxy or a misconfigured
+    /// origin rewrote it: every `Range` offset then addresses the compressed
+    /// stream, and chunks pulled that way cannot be stitched into the file the
+    /// user asked for. Rejecting is the only honest outcome.
+    fn content_encoding(resp: &reqwest::Response) -> Option<String> {
+        let raw = resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)?
+            .to_str()
+            .ok()?
+            .trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("identity") {
+            return None;
+        }
+        Some(raw.to_ascii_lowercase())
+    }
+
+    /// Parse a `Content-Range` header into `(start, end, total)`.
     ///
-    /// `bytes 0-99/100` -> 100. The forms `bytes */100` (a 416 reply) and
-    /// `bytes 0-99/*` (unknown total) are handled by the same parser.
-    fn total_from_content_range(value: &str) -> Option<u64> {
-        let after = value.trim().strip_prefix("bytes")?.trim();
-        let total = after.rsplit_once('/')?.1.trim();
-        total.parse().ok()
+    /// `bytes 0-99/100` -> `(0, 99, Some(100))`; `bytes 0-99/*` -> unknown
+    /// total; `bytes */100` (a 416 reply) has no byte range and is not a body
+    /// description, so it returns `None`.
+    fn content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+        let (unit, rest) = value.trim().split_once(' ')?;
+        if !unit.eq_ignore_ascii_case("bytes") {
+            return None;
+        }
+        let (range, total) = rest.trim().split_once('/')?;
+        let (start, end) = range.trim().split_once('-')?;
+        let start: u64 = start.trim().parse().ok()?;
+        let end: u64 = end.trim().parse().ok()?;
+        if end < start {
+            return None;
+        }
+        let total = if total.trim() == "*" { None } else { Some(total.trim().parse().ok()?) };
+        Some((start, end, total))
     }
 
     /// Ask a source for the file itself and read only the response headers.
@@ -665,26 +934,106 @@ impl Engine {
         headers: &[(String, String)],
     ) -> Result<(SourceInfo, reqwest::Response)> {
         let started = tokio::time::Instant::now();
-        let req = Self::apply_headers(self.client.get(url), headers)
-            .header(reqwest::header::RANGE, "bytes=0-");
-        {
-            let resp = timeout(REQUEST_TIMEOUT, req.send())
-                .await
-                .with_context(|| format!("GET request timed out: {}", url))??;
-            let latency = started.elapsed();
+        // Probe was the one request with no retry at all: a single 502/503 at
+        // submit time failed before a task record existed, even though the file
+        // was fine seconds later. Retry transient statuses and transport errors
+        // here; three attempts keep a genuinely dead host fast to report.
+        const MAX_PROBE_ATTEMPTS: u32 = 3;
+        let mut attempt = 0u32;
+        loop {
+            let req = Self::apply_headers(self.http().get(url), headers)
+                .header(reqwest::header::RANGE, "bytes=0-");
+            let resp = match timeout(REQUEST_TIMEOUT, req.send()).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    if attempt + 1 < MAX_PROBE_ATTEMPTS {
+                        attempt += 1;
+                        let wait = Duration::from_millis(500 << attempt.saturating_sub(1).min(2));
+                        warn!(url = %url, "probe request failed ({}), retry {} in {:?}", e, attempt, wait);
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(e).with_context(|| format!("GET request failed: {}", url));
+                }
+                Err(_) => {
+                    if attempt + 1 < MAX_PROBE_ATTEMPTS {
+                        attempt += 1;
+                        let wait = Duration::from_millis(500 << attempt.saturating_sub(1).min(2));
+                        warn!(url = %url, "probe timed out, retry {} in {:?}", attempt, wait);
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(anyhow!("GET request timed out: {}", url));
+                }
+            };
             let status = resp.status();
+            if Self::is_transient_status(status) {
+                if attempt + 1 < MAX_PROBE_ATTEMPTS {
+                    // The server's own pacing wins, but never park `submit`
+                    // behind one throttling edge for longer than 10 s.
+                    let wait = Self::retry_after(&resp)
+                        .unwrap_or_else(|| Duration::from_millis(500 << attempt.saturating_sub(1).min(2)))
+                        .min(Duration::from_secs(10));
+                    attempt += 1;
+                    warn!(
+                        url = %url,
+                        status = status.as_u16(),
+                        "transient probe failure, retry {} in {:?}",
+                        attempt,
+                        wait
+                    );
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "GET failed: HTTP {} from {} (after {} attempts)",
+                    status,
+                    url,
+                    attempt + 1
+                ));
+            }
+            if status == reqwest::StatusCode::NO_CONTENT
+                || status == reqwest::StatusCode::RESET_CONTENT
+            {
+                // 2xx without a body. A 0-byte download is legitimate only when
+                // the server says Content-Length: 0; these codes mean "there was
+                // nothing to send", which for a downloader is a failed request.
+                return Err(anyhow!(
+                    "HTTP {} from {}: the server returned no file body",
+                    status.as_u16(),
+                    url
+                ));
+            }
             if !status.is_success() {
                 return Err(anyhow!("GET failed: HTTP {} from {}", status, url));
             }
+            if let Some(enc) = Self::content_encoding(&resp) {
+                return Err(anyhow!(
+                    "HTTP {} from {} is `Content-Encoding: {}` although the request asked for identity; \
+                     range offsets would address compressed bytes, so the file cannot be assembled or verified. \
+                     Stop the proxy/plugin that re-encodes the response, or use a source that honours it.",
+                    status.as_u16(),
+                    url,
+                    enc
+                ));
+            }
+            let latency = started.elapsed();
             let h = resp.headers();
             let partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
-            let total = match h.get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
-                Some(v) => Self::total_from_content_range(v).unwrap_or(0),
-                None => h
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0),
+            let content_length = h
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let content_range = h
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(Self::content_range);
+            let (total, length_known) = match content_range {
+                // `bytes 0-99/100`: the total is authoritative.
+                Some((_, _, Some(total))) => (total, true),
+                // `bytes 0-99/*`: a range reply whose total is unknown.
+                Some((_, _, None)) => (content_length.unwrap_or(0), false),
+                None => (content_length.unwrap_or(0), content_length.is_some()),
             };
             let etag = h
                 .get(reqwest::header::ETAG)
@@ -694,10 +1043,31 @@ impl Engine {
                 .get(reqwest::header::LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            Ok((
-                SourceInfo { total, supports_range: partial, etag, last_modified, latency },
+            let content_type = h
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| {
+                    v.split(';').next().unwrap_or(v).trim().to_ascii_lowercase()
+                })
+                .filter(|v| !v.is_empty());
+            let attachment = h
+                .get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_ascii_lowercase().contains("attachment"))
+                .unwrap_or(false);
+            return Ok((
+                SourceInfo {
+                    total,
+                    length_known,
+                    supports_range: partial,
+                    etag,
+                    last_modified,
+                    latency,
+                    content_type,
+                    attachment,
+                },
                 resp,
-            ))
+            ));
         }
     }
 
@@ -790,6 +1160,7 @@ impl Engine {
                 supports_range: false,
                 etag: None,
                 last_modified: None,
+                content_type: None,
                 chunks: vec![Chunk { index: 0, start: 0, end: u64::MAX, downloaded: 0, done: false }],
                 status: TaskStatus::Pending,
                 sha256: checksum,
@@ -838,6 +1209,7 @@ impl Engine {
                 supports_range: true,
                 etag: None,
                 last_modified: None,
+                content_type: None,
                 chunks: vec![Chunk { index: 0, start: 0, end: u64::MAX, downloaded: 0, done: false }],
                 status: TaskStatus::Pending,
                 sha256: None,
@@ -915,10 +1287,26 @@ impl Engine {
         let Some((chosen_url, chosen, body)) = winner else {
             return Err(last_err.unwrap_or_else(|| anyhow!("no usable URL")));
         };
+        // Refuse a page before any task record exists. Saving the HTML and
+        // reporting `complete` is the worst possible answer: an agent then
+        // hands the caller a "video" that is a 1.4 MB web page. The escape
+        // hatch (`--allow-html`) is for people who really do want the page.
+        if !self.client_options().allow_html && chosen.is_html_page() {
+            drop(body);
+            bail!(
+                "{} returns an HTML page (Content-Type: {}), not a downloadable file. \
+                 hauler transfers bytes and does not parse pages: resolve the direct \
+                 file URL first, or pass --allow-html to save the page itself",
+                chosen_url,
+                chosen.content_type.as_deref().unwrap_or("text/html")
+            );
+        }
         ranked.sort_by_key(|(_, i)| i.latency);
 
         let (total, supports_range, etag, last_modified) =
             (chosen.total, chosen.supports_range, chosen.etag.clone(), chosen.last_modified.clone());
+        let length_known = chosen.length_known;
+        let content_type = chosen.content_type.clone();
         // Remove the winner from the pool it is about to be compared against.
         ranked.retain(|(u, _)| u != &chosen_url);
 
@@ -965,10 +1353,11 @@ impl Engine {
             mirror_auth,
             output: output.to_string(),
             total_len: Some(total),
-            length_known: total > 0,
+            length_known,
             supports_range,
             etag,
             last_modified,
+            content_type,
             chunks,
             status: TaskStatus::Pending,
             sha256: checksum,
@@ -1082,7 +1471,10 @@ impl Engine {
         // offset that gets requested as `bytes=N-`, so wiping the file while
         // keeping the offset writes the tail into a hole and leaves N bytes of
         // zeros in front. Only truncate when there is nothing to keep.
-        let streaming = total == 0;
+        // A zero-length body the server declared (`Content-Length: 0`) is a
+        // known-size empty file, not an unknown-length stream: it must be
+        // reported as verified rather than "unverified".
+        let streaming = total == 0 && !meta.length_known;
         let keep_partial = streaming && already > 0;
         let open_err = |e: std::io::Error| format!("cannot open {}: {}", out_path.display(), e);
         {
@@ -1102,12 +1494,6 @@ impl Engine {
                 }
             }
         }
-        let handle = match OpenOptions::new().create(true).write(true).open(&out_path).await {
-            Ok(f) => f,
-            Err(e) => return Err(self.fail(id, open_err(e)).await),
-        };
-        let file = Arc::new(Mutex::new(handle));
-
         let task_id = id.to_string();
         let candidates = meta.candidates.clone();
         let chunk_indices: Vec<usize> = meta.chunks.iter().filter(|c| !c.done).map(|c| c.index).collect();
@@ -1141,7 +1527,6 @@ impl Engine {
         let give_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let joined: Result<Vec<()>> = try_join_all((0..workers).map(|_| {
             let engine = engine.clone();
-            let file = file.clone();
             let task_id = task_id.clone();
             let candidates = candidates.clone();
             let limiter = limiter.clone();
@@ -1156,7 +1541,7 @@ impl Engine {
                         return Ok(());
                     }
                     if let Err(e) =
-                        engine.download_chunk(&task_id, idx, file.clone(), &candidates, &limiter, &give_up).await
+                        engine.download_chunk(&task_id, idx, &candidates, &limiter, &give_up).await
                     {
                         give_up.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Err(e);
@@ -1345,7 +1730,6 @@ impl Engine {
         &self,
         task_id: &str,
         idx: usize,
-        file: Arc<Mutex<File>>,
         candidates: &[String],
         limiter: &Limiter,
         give_up: &std::sync::atomic::AtomicBool,
@@ -1359,7 +1743,7 @@ impl Engine {
                 return Ok(());
             }
             match self
-                .download_chunk_once(task_id, idx, file.clone(), candidates, limiter, attempt, give_up)
+                .download_chunk_once(task_id, idx, candidates, limiter, attempt, give_up)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -1369,6 +1753,12 @@ impl Engine {
                     if e.to_string() == HALTED || !self.is_active(task_id).await {
                         info!(chunk = idx, "transfer halted by pause/cancel");
                         return Ok(());
+                    }
+                    // Disk full, read-only volume, lost permission: retrying
+                    // cannot help, and five backoffs only delay the report.
+                    if e.downcast_ref::<PermanentIo>().is_some() {
+                        warn!(chunk = idx, error = %e, "permanent IO failure; not retrying");
+                        return Err(e);
                     }
                     if attempt == MAX_CHUNK_RETRIES {
                         return Err(anyhow!("chunk {} failed after {} retries: {}", idx, attempt, e));
@@ -1415,7 +1805,6 @@ impl Engine {
         &self,
         task_id: &str,
         idx: usize,
-        file: Arc<Mutex<File>>,
         candidates: &[String],
         limiter: &Limiter,
         attempt: u32,
@@ -1426,6 +1815,18 @@ impl Engine {
         let meta = self.find(task_id).await.ok_or_else(|| anyhow!("task vanished"))?;
         let chunk = meta.chunks.get(idx).ok_or_else(|| anyhow!("bad chunk index"))?.clone();
         if chunk.done { return Ok(()); }
+        // Each chunk writes through its own handle. The old design shared one
+        // `Arc<Mutex<File>>`: every 256 KiB piece took a process-wide lock, seeked
+        // the one cursor and wrote. On a fast link that serialised the writers.
+        // Loopback median over 256 MiB (APFS, Python Range server): 8 connections
+        // 0.72 -> 0.80 GB/s, 16: 0.70 -> 0.79, 32: 0.68 -> 0.77. A private handle
+        // keeps the same bytes, removes the shared cursor and the lock from the
+        // hot path, and costs one extra `open` per chunk (≤64).
+        let mut out = OpenOptions::new()
+            .write(true)
+            .open(&meta.output)
+            .await
+            .map_err(|e| write_error(&format!("cannot open {} for writing", meta.output), e))?;
 
         let streaming = chunk.end == u64::MAX; // unknown-length stream
         let mut last_err = None;
@@ -1451,7 +1852,7 @@ impl Engine {
             // that a fresh request would cost - the entire saving for a small file.
             let primed = self.take_primed(task_id, cand, resume_at).await;
             let is_primed = primed.is_some();
-            let mut req = Self::apply_headers(self.client.get(cand), &self.headers_for(&meta, cand));
+            let mut req = Self::apply_headers(self.http().get(cand), &self.headers_for(&meta, cand));
             if streaming {
                 // Ask for the tail. A server that ignores Range answers 200 and resends
                 // the whole body - that case is handled below, never blindly appended.
@@ -1460,6 +1861,17 @@ impl Engine {
                 }
             } else {
                 req = req.header(reqwest::header::RANGE, format!("bytes={}-{}", resume_at, chunk.end));
+            }
+            // Tell the server which version this partial belongs to. If the file
+            // was replaced mid-transfer, a compliant server answers the whole new
+            // body (200) instead of bytes at an offset that no longer means the
+            // same thing; the 200 handling below then refuses to mix them.
+            if resume_at > 0 && !streaming && meta.supports_range {
+                if let Some(tag) = meta.etag.as_deref() {
+                    req = req.header(reqwest::header::IF_RANGE, tag);
+                } else if let Some(lm) = meta.last_modified.as_deref() {
+                    req = req.header(reqwest::header::IF_RANGE, lm);
+                }
             }
             // (response, how long its headers took to arrive)
             let sent: Result<(reqwest::Response, Duration)> = match primed {
@@ -1497,29 +1909,127 @@ impl Engine {
                     chunk.end
                 );
             }
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                || status == reqwest::StatusCode::FORBIDDEN
+            if status == reqwest::StatusCode::NO_CONTENT
+                || status == reqwest::StatusCode::RESET_CONTENT
             {
-                warn!(chunk = idx, url = %cand, "throttled/rejected: {}", status);
+                last_err = Some(anyhow!(
+                    "HTTP {} from {}: the server returned no body",
+                    status.as_u16(),
+                    cand
+                ));
+                continue;
+            }
+            if Self::is_transient_status(status) {
+                // 429/503/504 are explicit "come back later"; a 502 from a CDN
+                // edge is a single bad node and the next attempt usually works.
+                // The old code retried only 429/503 and failed the whole task
+                // on one 502 even when the file was fine.
+                warn!(chunk = idx, url = %cand, "transient failure: {}", status);
+                let wait = Self::retry_after(&resp);
                 last_err = Some(anyhow!("HTTP {} from {}", status, cand));
+                if let Some(d) = wait {
+                    // Honour the server's own pacing, but never park a task for
+                    // minutes behind one throttling edge.
+                    tokio::time::sleep(d.min(Duration::from_secs(30))).await;
+                }
                 continue;
             }
             if !status.is_success() {
                 last_err = Some(anyhow!("HTTP {} from {}", status, cand));
                 continue;
             }
+            if let Some(enc) = Self::content_encoding(&resp) {
+                // Compressed bytes at an offset this chunk did not ask for in
+                // compressed space; concatenating them would produce a file that
+                // is neither the original nor a valid archive.
+                last_err = Some(anyhow!(
+                    "{} returned Content-Encoding: {} although identity was requested; \
+                     refusing to write encoded bytes into the file",
+                    cand,
+                    enc
+                ));
+                continue;
+            }
 
             // Decide where this response's first byte belongs.
-            // 206 => the body starts exactly at `resume_at`.
+            // 206 => the body must start exactly at `resume_at`; this is checked
+            //        against `Content-Range`, never assumed from the status alone.
             // 200 => the server ignored Range and is resending from byte 0.
             //        Appending it at `resume_at` would silently corrupt the file
-            //        (this was a real data-corruption bug), so restart instead.
+            //        (this was a real data-corruption bug).
             let write_at = if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                resume_at
+                match resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(Self::content_range)
+                {
+                    Some((start, _end, total)) => {
+                        if start != resume_at {
+                            // The bytes are from somewhere else in the file. Writing
+                            // them here would splice two offsets together; no size
+                            // check can catch that afterwards.
+                            last_err = Some(anyhow!(
+                                "206 from {} starts at byte {} but this chunk asked for {}; \
+                                 refusing to splice the file",
+                                cand,
+                                start,
+                                resume_at
+                            ));
+                            continue;
+                        }
+                        if let Some(known) = meta.total_len.filter(|&t| t > 0) {
+                            match total {
+                                Some(reported) if reported != known => {
+                                    // A mirror holding a different (older or newer) file.
+                                    last_err = Some(anyhow!(
+                                        "206 from {} reports a total of {} bytes, task expects {}; \
+                                         source is not the same file",
+                                        cand,
+                                        reported,
+                                        known
+                                    ));
+                                    continue;
+                                }
+                                // `bytes A-B/*` proves neither the length nor that this
+                                // is the same file. With a known task length there is
+                                // nothing to compare against, so the source cannot be
+                                // trusted to fill a chunk.
+                                None => {
+                                    last_err = Some(anyhow!(
+                                        "206 from {} hides the total length (`/*`) while the \
+                                         task expects {} bytes; source cannot be verified",
+                                        cand,
+                                        known
+                                    ));
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        resume_at
+                    }
+                    // Some servers omit Content-Range on a 206. At offset 0 the
+                    // placement is unambiguous (the body is the file's head), so
+                    // that case keeps working; anywhere else there is no way to
+                    // prove where the bytes belong, and guessing is how a file
+                    // gets silently spliced.
+                    None if resume_at == 0 => 0,
+                    None => {
+                        last_err = Some(anyhow!(
+                            "206 from {} has no Content-Range and the chunk resumes at {}; \
+                             refusing to place its body",
+                            cand,
+                            resume_at
+                        ));
+                        continue;
+                    }
+                }
             } else if resume_at == 0 {
                 0
-            } else if chunk.start == 0 {
+            } else if !meta.supports_range && chunk.start == 0 {
+                // The source never supported Range: a whole-body restart is the
+                // only way forward, and it must rewrite from byte 0.
                 warn!(
                     chunk = idx, url = %cand, discarded = chunk.downloaded,
                     "server ignored Range on resume; restarting this chunk from 0"
@@ -1527,7 +2037,17 @@ impl Engine {
                 self.reset_chunk(task_id, idx).await;
                 0
             } else {
-                last_err = Some(anyhow!("server ignored Range mid-file on {}", cand));
+                // This source advertised Range at submit time and is now
+                // answering a ranged request with the whole file (the file
+                // changed, or Range support disappeared). Skipping the source is
+                // the only safe move; mixing its bytes with the existing partial
+                // cannot be detected later.
+                last_err = Some(anyhow!(
+                    "{} answered 200 to a Range request at offset {}: the file changed \
+                     upstream or the source stopped honouring Range; refusing to mix bytes",
+                    cand,
+                    resume_at
+                ));
                 continue;
             };
 
@@ -1535,8 +2055,9 @@ impl Engine {
             // A streaming restart rewrites the file from scratch: drop any stale
             // tail left by the discarded attempt, otherwise it survives past EOF.
             if streaming && write_at == 0 && resume_at > 0 {
-                let f = file.lock().await;
-                f.set_len(0).await?;
+                out.set_len(0)
+                    .await
+                    .map_err(|e| write_error("cannot truncate the output file", e))?;
             }
             let stall_after = self.stall_timeout(rtt, attempt);
             let mut pos = write_at;
@@ -1557,14 +2078,12 @@ impl Engine {
                         }
                         Ok(Some(Err(e))) => {
                             warn!(chunk = idx, url = %cand, error = ?e, "stream read failed, will retry");
-                            let mut f = file.lock().await;
-                            let _ = f.flush().await;
+                            let _ = out.flush().await;
                             bail!("stream error on chunk {}: {:?}", idx, e);
                         }
                         Ok(None) => break,
                         Err(_) => {
-                            let mut f = file.lock().await;
-                            let _ = f.flush().await;
+                            let _ = out.flush().await;
                             bail!(
                                 "no data for {:.1}s on chunk {} (stalled peer)",
                                 stall_after.as_secs_f64(),
@@ -1610,15 +2129,14 @@ impl Engine {
                 // chunk, so the cap is the process total. Sleeping here
                 // (not inside the file lock) keeps connections independent.
                 limiter.acquire(n).await;
-                {
-                    // Hold the file lock ONLY around the write, never across an
-                    // await on the network. Holding it across `stream.next()`
-                    // serialised every connection: measured 125 KiB/s at 16
-                    // connections where raw curl parallelism reached 250 KiB/s.
-                    let mut f = file.lock().await;
-                    f.seek(std::io::SeekFrom::Start(pos)).await?;
-                    f.write_all(bytes).await?;
-                }
+                // The handle is private to this chunk, so no lock and no shared
+                // cursor: seek/write touch only this chunk's byte range.
+                out.seek(std::io::SeekFrom::Start(pos))
+                    .await
+                    .map_err(|e| write_error("cannot seek in the output file", e))?;
+                out.write_all(bytes)
+                    .await
+                    .map_err(|e| write_error("cannot write the output file", e))?;
                 pos += n;
                 cursor += n as usize;
                 let mut state = self.state.lock().await;
@@ -1657,18 +2175,16 @@ impl Engine {
                 }
                 drop(state);
                 if halted {
-                    let mut f = file.lock().await;
-                    let _ = f.flush().await;
+                    let _ = out.flush().await;
                     return Err(anyhow!("{}", HALTED));
                 }
                 if handed_over {
                     break;
                 }
             }
-            {
-                let mut f = file.lock().await;
-                f.flush().await?;
-            }
+            out.flush()
+                .await
+                .map_err(|e| write_error("cannot flush the output file", e))?;
             // EOF. For a known-size chunk, "the stream ended" is NOT the same
             // as "the chunk is complete": a server that closes the connection
             // mid-body produces a clean EOF too. Marking it done here used to
@@ -2020,6 +2536,7 @@ mod tests {
             supports_range: true,
             etag: None,
             last_modified: None,
+            content_type: None,
             chunks: vec![Chunk { index: 0, start: 0, end: 99, downloaded, done: false }],
             status,
             sha256: None,
@@ -2721,6 +3238,302 @@ mod tests {
             !bytes.contains(&b'a'),
             "bytes from the old version survived: the resume was not invalidated"
         );
+    }
+
+    // ---------------------------------------------------------------
+    // Transport correctness: headers that lie about their bytes, transient
+    // failures, and page URLs must be refused rather than "completed".
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn a_bad_network_option_fails_without_replacing_the_working_client() {
+        // GUI saves go through `reload_network`; a bad value must be rejected
+        // before it can be persisted, and the old client must stay in service.
+        let dir = tmp_dir("reload-bad");
+        let engine = Engine::new(dir).unwrap();
+        let before = engine.client_options();
+        assert!(before.proxy.is_none());
+        let bad_proxy = ClientOptions {
+            proxy: Some("not a proxy".into()),
+            ..Default::default()
+        };
+        assert!(engine.reload_network(bad_proxy).is_err(), "an unparsable proxy must fail");
+        let missing_ca = ClientOptions {
+            ca_bundle: Some(std::path::PathBuf::from("/nonexistent/ca.pem")),
+            ..Default::default()
+        };
+        assert!(engine.reload_network(missing_ca).is_err(), "a missing CA bundle must fail");
+        assert!(
+            engine.client_options().proxy.is_none(),
+            "failed reloads must leave the previous options in place"
+        );
+    }
+
+    #[test]
+    fn content_range_parser_only_accepts_real_byte_ranges() {
+        assert_eq!(Engine::content_range("bytes 0-99/100"), Some((0, 99, Some(100))));
+        assert_eq!(Engine::content_range("bytes 5-9/*"), Some((5, 9, None)));
+        assert_eq!(
+            Engine::content_range("BYTES 5-9/10"),
+            Some((5, 9, Some(10))),
+            "the unit is case-insensitive"
+        );
+        // `bytes */100` is a 416 reply: it describes no body, so there is no
+        // start offset to place. Treating it as a range would be a guess.
+        assert_eq!(Engine::content_range("bytes */100"), None);
+        assert_eq!(Engine::content_range("bytes 9-5/10"), None, "end before start");
+        assert_eq!(Engine::content_range("items 0-9/10"), None, "wrong unit");
+        assert_eq!(Engine::content_range("bytes 0-9/notanumber"), None);
+    }
+
+    #[test]
+    fn transient_statuses_are_retried_and_client_errors_are_not() {
+        for code in [403u16, 408, 425, 429, 500, 502, 503, 504] {
+            let s = reqwest::StatusCode::from_u16(code).unwrap();
+            assert!(Engine::is_transient_status(s), "{} should be retryable", code);
+        }
+        for code in [400u16, 401, 404, 410, 416] {
+            let s = reqwest::StatusCode::from_u16(code).unwrap();
+            assert!(!Engine::is_transient_status(s), "{} must not be retried blindly", code);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misplaced_206_is_never_written() {
+        // Chunk 1 asks for bytes 2097152-4194303. The server answers 206 but
+        // labels the body "bytes 0-2097151": a stale mirror or a broken proxy
+        // does exactly this. Writing it at 2097152 would silently replace half
+        // of the file with the wrong half - and the final size check would still
+        // pass. The engine must refuse the response instead.
+        const TOTAL: u64 = 4 * 1024 * 1024;
+        const HALF: usize = 2 * 1024 * 1024;
+        let base = serve(|req| {
+            let (start, _) = range_of(req).unwrap_or((0, None));
+            if start == 0 {
+                ranged(0, HALF as u64 - 1, TOTAL, &vec![b'a'; HALF], "v1")
+            } else {
+                // Claims to start at 0 while the request was for the second half.
+                ranged(0, HALF as u64 - 1, TOTAL, &vec![b'b'; HALF], "v1")
+            }
+        })
+        .await;
+        let dir = tmp_dir("misplaced-range");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("split.bin");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(2), None, vec![], None, false)
+            .await
+            .unwrap();
+        let result = engine.start(&m.task_id).await;
+        assert!(result.is_err(), "a misplaced 206 must fail the task");
+
+        let t = engine.find(&m.task_id).await.unwrap();
+        assert_eq!(t.status, TaskStatus::Error);
+        assert!(
+            t.error.as_deref().unwrap_or("").contains("Content-Range")
+                || t.error.as_deref().unwrap_or("").contains("starts at byte"),
+            "the reason must name the bad range: {:?}",
+            t.error
+        );
+
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(bytes.len() as u64, TOTAL);
+        assert!(bytes[..HALF].iter().all(|b| *b == b'a'), "chunk 0 bytes are intact");
+        assert!(
+            bytes[HALF..].iter().all(|b| *b == 0),
+            "the misplaced body was written into chunk 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_gateway_is_retried_instead_of_failing_the_task() {
+        // One 502 from a CDN edge used to fail the whole download even though the
+        // very next request served the file. It is a transient edge failure.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = calls.clone();
+        let base = serve(move |req| {
+            // The probe asks for `bytes=0-`; the chunk asks for an explicit end.
+            if req.to_ascii_lowercase().contains("range: bytes=0-1023") {
+                let attempt = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    return b"HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                }
+            }
+            ranged(0, 1023, 1024, &[b'x'; 1024], "v1")
+        })
+        .await;
+        let dir = tmp_dir("gateway-retry");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("retry.bin");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        let done = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Complete, "{:?}", done.error);
+        assert_eq!(std::fs::read(&out).unwrap(), vec![b'x'; 1024]);
+    }
+
+    #[tokio::test]
+    async fn a_transient_probe_failure_is_retried_before_giving_up() {
+        // The probe is the first request a submit makes. A 503 there used to
+        // fail before a task existed, so the whole retry machinery downstream
+        // never ran. The first request now gets one retry.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = calls.clone();
+        let base = serve(move |_req| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+            }
+            ranged(0, 1023, 1024, &[b'y'; 1024], "p1")
+        })
+        .await;
+        let dir = tmp_dir("probe-retry");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("probe.bin");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .expect("a single 503 at probe time must not fail submit");
+        let done = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Complete, "{:?}", done.error);
+        assert_eq!(std::fs::read(&out).unwrap(), vec![b'y'; 1024]);
+    }
+
+    #[tokio::test]
+    async fn an_html_page_is_refused_before_a_task_exists() {
+        // The exact failure seen with a video/watch URL: the server answers 200
+        // with a page. Saving it and reporting `complete` hands the caller a
+        // "file" it cannot open. Refuse, and say why, before creating a record.
+        let body = b"<html><body>not the file</body></html>";
+        let base = serve(move |_req| {
+            let mut r = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        })
+        .await;
+        let dir = tmp_dir("html-page");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("video.mp4");
+        let err = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .expect_err("an HTML page must not become a task");
+        assert!(err.to_string().contains("HTML page"), "{err}");
+        assert!(err.to_string().contains("--allow-html"), "the escape hatch must be named");
+        assert!(engine.list().await.is_empty(), "no task record may be created");
+        assert!(!out.exists(), "nothing may be written");
+    }
+
+    #[tokio::test]
+    async fn a_gzipped_body_is_refused_instead_of_written_as_the_file() {
+        // A proxy or a misconfigured origin may compress the body even though
+        // the request said `Accept-Encoding: identity`. Range offsets then point
+        // into the compressed stream, so the bytes on disk are not the file.
+        let body = b"definitely not gzip, just bytes";
+        let base = serve(move |_req| {
+            let mut r = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        })
+        .await;
+        let dir = tmp_dir("encoded");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("encoded.bin");
+        let err = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .expect_err("an encoded body must not become a file");
+        assert!(err.to_string().contains("Content-Encoding"), "{err}");
+        assert!(!out.exists(), "no encoded bytes may be written");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_attachment_html_is_downloaded_when_allowed() {
+        // Two ways to legitimately save HTML: the server says attachment, or the
+        // caller passes --allow-html (ClientOptions::allow_html).
+        let body = b"<html>archive page</html>";
+        let base = serve(move |_req| {
+            let mut r = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        })
+        .await;
+        let dir = tmp_dir("html-allowed");
+        let engine = Engine::with_options(
+            dir.clone(),
+            ClientOptions { allow_html: true, ..Default::default() },
+        )
+        .unwrap();
+        let out = dir.join("page.html");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(m.content_type.as_deref(), Some("text/html"));
+        let done = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Complete);
+        assert_eq!(std::fs::read(&out).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn a_204_is_reported_as_no_body_not_an_empty_file() {
+        let base = serve(|_req| {
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let dir = tmp_dir("no-content");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let err = engine
+            .submit(&base, "empty.bin", vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .expect_err("204 means there is no file");
+        assert!(err.to_string().contains("no file body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_zero_length_file_is_verified_by_size_not_unverified() {
+        let base = serve(|_req| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let dir = tmp_dir("zero-length");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("empty.txt");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        let done = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Complete);
+        assert!(done.length_known, "Content-Length: 0 is a declared length");
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
+        let result = crate::model::TaskResult::from_meta(&done);
+        assert_eq!(result.integrity, "size", "an empty declared file is verified");
+    }
+
+    #[test]
+    fn an_invalid_proxy_fails_when_the_client_is_built() {
+        let dir = tmp_dir("bad-proxy");
+        let err = Engine::with_options(
+            dir,
+            ClientOptions { proxy: Some("not a proxy".into()), ..Default::default() },
+        )
+        .err()
+        .expect("a proxy without a scheme must be rejected");
+        assert!(err.to_string().contains("proxy"), "{err}");
     }
 
     /// A source that answers is used right away. A mirror that accepts the

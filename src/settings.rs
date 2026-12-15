@@ -111,6 +111,21 @@ pub struct Settings {
     pub speed_profile: SpeedProfile,
     /// Cap used by the turtle position. Empty falls back to `512K`.
     pub speed_throttle: String,
+    /// Proxy for every request: `http://127.0.0.1:7890`, `socks5://…`.
+    /// Empty means "use the process environment" (reqwest reads HTTP(S)_PROXY).
+    pub proxy: String,
+    /// Accept invalid or self-signed certificates. Needed behind a MITM proxy
+    /// whose CA is not in the keychain, and for self-hosted NAS endpoints.
+    pub insecure_tls: bool,
+    /// Save `text/html` responses instead of refusing them. Off by default:
+    /// a page link is not a file, and "complete" on an HTML page is a lie.
+    pub allow_html: bool,
+    /// Extra PEM bundle of root certificates (private CA not in the system store).
+    pub ca_bundle: String,
+    /// Let repository downloads try the codeload archive (one stream, verified
+    /// file by file) before falling back to one request per file. Off means the
+    /// old path only; useful when a proxy mangles long-lived streams.
+    pub repo_archive: bool,
 }
 
 impl Default for Settings {
@@ -125,6 +140,11 @@ impl Default for Settings {
             existing_file: ExistingFile::Rename,
             speed_profile: SpeedProfile::Smart,
             speed_throttle: String::new(),
+            proxy: String::new(),
+            insecure_tls: false,
+            allow_html: false,
+            ca_bundle: String::new(),
+            repo_archive: true,
         }
     }
 }
@@ -137,6 +157,8 @@ impl Settings {
         out.max_speed = self.max_speed.trim().to_string();
         out.download_dir = self.download_dir.trim().to_string();
         out.speed_throttle = self.speed_throttle.trim().to_string();
+        out.proxy = self.proxy.trim().to_string();
+        out.ca_bundle = self.ca_bundle.trim().to_string();
         // The turbo position always means "all connections"; storing 64 here
         // keeps new submissions consistent with what the slider advertises.
         if out.speed_profile == SpeedProfile::Turbo {
@@ -168,6 +190,24 @@ impl Settings {
 
 fn path(work_dir: &Path) -> PathBuf {
     work_dir.join("settings.json")
+}
+
+/// Whether repository tasks may use the archive fast path.
+///
+/// Precedence mirrors the network options: `settings.json` first, then
+/// `HAULER_NO_ARCHIVE=1` as the per-process escape hatch (a container or CI run
+/// can disable it without editing the user's config).
+pub fn repo_archive_enabled(work_dir: &Path) -> bool {
+    let env_off = std::env::var("HAULER_NO_ARCHIVE")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes"
+        })
+        .unwrap_or(false);
+    if env_off {
+        return false;
+    }
+    load(work_dir).repo_archive
 }
 
 pub fn load(work_dir: &Path) -> Settings {
@@ -225,6 +265,7 @@ mod tests {
         assert!(s.download_dir.is_empty());
         assert_eq!(s.connections, 16);
         assert_eq!(s.theme, Theme::System);
+        assert!(s.repo_archive, "the verified archive path is on by default");
     }
 
     #[test]
@@ -241,6 +282,11 @@ mod tests {
             existing_file: ExistingFile::Ask,
             speed_profile: SpeedProfile::Throttle,
             speed_throttle: "1M".into(),
+            proxy: "http://127.0.0.1:7890".into(),
+            insecure_tls: true,
+            allow_html: true,
+            ca_bundle: "/tmp/ca.pem".into(),
+            repo_archive: false,
         };
         save(&dir, &s).unwrap();
         assert_eq!(load(&dir), s);

@@ -1723,7 +1723,9 @@ impl DownloadGui {
         const W: f32 = 640.0;
         const NAV_W: f32 = 124.0;
         const PANE_W: f32 = W - NAV_W - 41.0;
-        const BODY_H: f32 = 316.0;
+        // Fits the six rows of the General page (language, appearance, folder,
+        // proxy, TLS, page policy) plus the pinned footer.
+        const BODY_H: f32 = 356.0;
 
         let closed = modal_frame(
             ctx,
@@ -1824,6 +1826,34 @@ impl DownloadGui {
                                 }
                                 if shown != original {
                                     draft.download_dir = shown.trim().to_string();
+                                }
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "代理", "Proxy"), |ui| {
+                                field(
+                                    ui,
+                                    &p,
+                                    &mut draft.proxy,
+                                    ui.available_width().min(300.0),
+                                    l(cjk, "http://127.0.0.1:7890，留空为直连", "http://127.0.0.1:7890, empty = direct"),
+                                    Some(egui::Id::new("set-proxy")),
+                                    None,
+                                );
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "证书", "TLS"), |ui| {
+                                let labels = [l(cjk, "校验", "Verify"), l(cjk, "不校验", "Skip")];
+                                let on = if draft.insecure_tls { 1 } else { 0 };
+                                if let Some(i) = segmented(ui, &p, "set-insecure", &labels, on) {
+                                    draft.insecure_tls = i == 1;
+                                }
+                            });
+                            ui.add_space(10.0);
+                            form_row(ui, &p, 124.0, l(cjk, "网页链接", "Web pages"), |ui| {
+                                let labels = [l(cjk, "拒绝", "Refuse"), l(cjk, "保存", "Save")];
+                                let on = if draft.allow_html { 1 } else { 0 };
+                                if let Some(i) = segmented(ui, &p, "set-allow-html", &labels, on) {
+                                    draft.allow_html = i == 1;
                                 }
                             });
                         }
@@ -1943,6 +1973,22 @@ impl DownloadGui {
                     l(cjk, "限速格式错误", "bad speed cap"),
                     e
                 ));
+                self.settings_draft = Some(draft);
+                return;
+            }
+            // Proxy / TLS / page policy live in the HTTP client. Validate and
+            // swap it BEFORE writing the file: a proxy string the client cannot
+            // build must not be persisted, or the next launch would fail to
+            // start. A failed swap leaves the previous client alive.
+            let net = crate::engine::ClientOptions {
+                proxy: Some(draft.proxy.trim().to_string()).filter(|p| !p.is_empty()),
+                insecure_tls: draft.insecure_tls,
+                allow_html: draft.allow_html,
+                ca_bundle: Some(std::path::PathBuf::from(draft.ca_bundle.trim()))
+                    .filter(|_| !draft.ca_bundle.trim().is_empty()),
+            };
+            if let Err(e) = self.app.reload_network(net) {
+                self.settings_error = Some(e.to_string());
                 self.settings_draft = Some(draft);
                 return;
             }

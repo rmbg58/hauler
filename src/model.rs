@@ -97,6 +97,11 @@ pub struct TaskMeta {
     pub supports_range: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Media type the server declared, lowercased and without parameters
+    /// (e.g. `application/pdf`). Recorded so `status` can explain what a file
+    /// actually is, and so an HTML page saved on purpose is recognisable.
+    #[serde(default)]
+    pub content_type: Option<String>,
     pub chunks: Vec<Chunk>,
     pub status: TaskStatus,
     pub sha256: Option<String>,
@@ -208,7 +213,9 @@ fn integrity_of(meta: &TaskMeta) -> String {
     }
     let downloaded: u64 = meta.chunks.iter().map(|c| c.downloaded).sum();
     match meta.total_len {
-        Some(total) if meta.length_known && total > 0 && downloaded == total => "size".to_string(),
+        // A declared length of 0 is still a declared length: an empty file that
+        // the server described exactly is verified, not "unverified".
+        Some(total) if meta.length_known && downloaded == total => "size".to_string(),
         _ => "unverified".to_string(),
     }
 }
