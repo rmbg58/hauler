@@ -780,7 +780,7 @@ pub async fn download_repo(repo_ref: RepoRef, dest: &Path, opts: RepoOptions) ->
     // anything that does not match is left to the per-file pass below - which
     // also owns resume, dedup and submodules. So this can only save requests,
     // never weaken a check.
-    if opts.archive && blobs.len() >= ARCHIVE_MIN_FILES && total_bytes <= ARCHIVE_MAX_BYTES {
+    if opts.archive && archive_eligible(blobs.len(), total_bytes) {
         match fetch_archive(&gh, &repo_ref, &commit, dest, &blobs, &limiter, Arc::clone(&progress), &opts.stop).await {
             Ok(p) => info!(files = p.verified, bytes = p.bytes, "archive fast path verified"),
             Err(e) => warn!("archive fast path skipped: {:#}", e),
@@ -1343,6 +1343,12 @@ async fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
 }
 
 
+/// Whether the archive shortcut is worth trying at all: enough files that one
+/// request per file dominates, and small enough to fit one stream.
+fn archive_eligible(files: usize, total_bytes: u64) -> bool {
+    files >= ARCHIVE_MIN_FILES && total_bytes <= ARCHIVE_MAX_BYTES
+}
+
 // ------------------------------------------------------------ archive fast path
 
 struct ArchivePass {
@@ -1719,14 +1725,15 @@ mod tests {
     }
 
     #[test]
-    fn archive_is_skipped_for_small_repositories() {
-        // Below ARCHIVE_MIN_FILES a single stream costs more than the per-file
-        // path (no reuse, one connection), so the fast path must stay off.
-        assert!(ARCHIVE_MIN_FILES >= 2);
-        let mut opts = RepoOptions::default();
-        assert!(opts.archive);
-        opts.archive = false;
-        assert!(!opts.archive);
+    fn archive_is_only_attempted_for_many_small_files() {
+        // One request per file is what the archive replaces, so a short tree
+        // gains nothing; a tree above the size cap would turn into one long
+        // stream that the per-file path beats.
+        assert!(!archive_eligible(ARCHIVE_MIN_FILES - 1, 1 << 20));
+        assert!(archive_eligible(ARCHIVE_MIN_FILES, 1 << 20));
+        assert!(archive_eligible(1_000, ARCHIVE_MAX_BYTES));
+        assert!(!archive_eligible(1_000, ARCHIVE_MAX_BYTES + 1));
+        assert!(RepoOptions::default().archive);
     }
 
     #[test]

@@ -57,6 +57,13 @@ impl App {
         Ok(Self { engine: Arc::new(Engine::with_options(work_dir, opts)?) })
     }
 
+    /// App for commands that only touch the task list. No HTTP client is built,
+    /// so `list`/`status`/`pause`/`cancel`/`remove`/`wait` stay at process start
+    /// cost instead of paying the native-root load.
+    pub fn new_state_only(work_dir: std::path::PathBuf) -> Result<Self> {
+        Ok(Self { engine: Arc::new(Engine::state_only(work_dir)?) })
+    }
+
     pub async fn submit(
         &self,
         url: &str,

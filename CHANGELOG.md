@@ -2,6 +2,35 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.2.14 — 2026-12-15
+
+独立评估（0.2.13）列出的问题全部修掉。行为变化集中在一处判断上：**状态是过去时，不能当成现在时**。
+
+**正确性**
+
+- `complete` 任务的文件被外部截断后，`start` 不再回 `status=complete` 就退出。完成态现在比对文件实际长度与记录的 `total_len`，不符就打印 `output missing or truncated; re-downloading completed task` 并重新下载；目录产物（repo）仍直接返回，不做这项判断。
+- 任务状态文件损坏时先抢救再放弃：逐个元素解析数组，能读的记录保留；尾部被截断时按「最后一个完整顶层对象」补 `]` 重试（不是找最后一个 `}` —— 每个任务都嵌套 `chunks`，那样会落在对象内部）。抢救成功会留一份 `.corrupt` 备份并在日志里说明，被救回的记录数写进 `tasks` 字段。
+- 跨进程写-写窗口关闭：`persist` 的「读别人的版本 → 合并 → 写回」现在整段持有 `tasks.json.lock`（`File::lock`，advisory、随描述符关闭释放，进程崩了不会留下死锁）。此前两个进程从同一快照出发时，后写的那个 `rename` 会静默丢掉另一个刚建的任务。锁失败不致命，退回原来的无锁行为。
+- 状态文件自身也补了 `sync_all()`：`rename` 只保证名字的原子替换，不保证内容落盘，断电时可能留下 0 字节的 `tasks.json`。
+- 完成判定前对输出文件做一次 `sync_all()`：进程在报 `complete` 之后被杀，文件内容也已经在盘上。刷新失败只告警，不把已成功的传输判成失败。
+- 确定性错误不再重试：`416`、`206` 起点/总长不符、`/*` 隐藏总长、无 `Content-Range` 的偏移请求、对 Range 请求回 `200`，统一包装成 `PermanentSource`，一次即失败并回 `source changed upstream; not retrying`。此前这类错误会烧满 5 次退避（约 6 s）再报同一个原因。
+
+**启动开销**
+
+- `list` / `status` / `pause` / `cancel` / `wait` / `remove` 不再构建 HTTP 客户端，只走状态文件（`Engine::state_only`）。macOS 上构建 reqwest 客户端要加载系统根证书库，实测每条约 190 ms；这些命令此前 `list` 要 169–222 ms，现在回到 20 ms 量级。网络类命令（`submit` / `start` / `repo`）仍在首次用到时惰性建客户端，`reload_network` 之后照样能用新配置。
+- 需要联网的命令不受影响；`--version` 一类纯二进制启动本就没有这项开销。
+
+**工具与文档**
+
+- MCP 握手报的版本号此前硬编码在 0.2.10，落后了三个版本；改为 0.2.14，并加了一条测试（`mcp_version_matches_the_crate_version`）比对 `CARGO_PKG_VERSION`，以后版本号漂移会直接让测试失败。
+- 归档准入条件提成 `archive_eligible(files, total_bytes)`，替掉原先写在 `download_repo` 里的内联布尔表达式；对应的测试从「断言常量」改成边界断言（31/32 文件、512 MiB 与 +1 字节）。
+- 短包错误的文案不再展开 `reqwest::Error` 的 Debug 结构，只给可读的原因。
+- README 补两处：`repo` 的 token 也会发往 `codeload.github.com`（归档通道）；状态类命令不建客户端、网络类命令在 macOS 仍有约 190 ms 原生根证书开销。
+
+**关于 0.2.13 的吞吐数字**
+
+- 0.2.13 记的「+11%～+14%」在本轮独立复测中**无法复现**。用 `sendfile` + fork-per-connection 的本地 origin、512 MiB 文件、扣除各自启动基线后：新版 1.16–1.19 GB/s，旧版 0.40–0.63 GB/s，同一二进制重复运行本身就有 2–3 倍波动。能站得住的结论只有一条：新版传输阶段不比旧版慢，启动开销才是真实回归。具体百分比请勿引用。
+
 ## 0.2.13 — 2026-12-14
 
 **吞吐**

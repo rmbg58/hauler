@@ -396,6 +396,10 @@ TLS 同时加载内置根证书与系统证书库（macOS 钥匙串 / Linux ca-c
 | GitHub Release（经代理） | 36.4 KiB/s | 50.7 KiB/s | **1.4x** —— 瓶颈在出口，不在连接数 |
 | GitHub Release + 镜像路由 | — | 46.0 KiB/s | **1.4x** —— 整条国际路径被限死，镜像也救不了 |
 
+**单条命令的固定开销也要算。** 在 macOS 上构建 HTTP 客户端需要加载系统根证书库，约 190 ms。hauler 把
+`list` / `status` / `pause` / `cancel` / `wait` / `remove` 与网络解耦（只读状态文件），这些命令回到 20 ms 量级；
+`submit` / `start` / `repo` 仍要建客户端，仍付这 190 ms —— 一次下载动辄数秒，这笔开销只影响「连续发很多条小命令」的场景。
+
 **结论：多连接只在"服务端按连接限速"时有收益。** 如果瓶颈是本机出口带宽或国际链路，
 加连接数、换镜像都没用 —— 这不是工具能解决的问题，任何下载器都一样。
 反过来，链路本身很快时单连接就能跑满，也就不需要加速。
@@ -463,7 +467,7 @@ zip 在结构上给不了的三个能力：
 （`BurntSushi/ripgrep`）：归档 4.23～9.87 s、网络 655 KB；逐文件 7.07～16.92 s、网络 3.34 MB，两路产物 `diff -rq` 完全一致。
 不需要它时用 `--no-archive`，或在 `settings.json` 写 `"repo_archive": false`（也可设 `HAULER_NO_ARCHIVE=1`）。
 
-`repo` 模式下 token 只发往 `api.github.com` 与 `raw.githubusercontent.com`（同一信任域），不经过任何第三方镜像。
+`repo` 模式下 token 只发往 `api.github.com`、`raw.githubusercontent.com` 与 `codeload.github.com`（归档通道，同一信任域），不经过任何第三方镜像。
 
 ---
 
@@ -510,6 +514,8 @@ HAULER_THEME=dark hauler gui
 - **凭据会落盘。** `--bearer` / `-H` 传入的请求头随任务写进 `<dir>/tasks.json`，因为续传需要它们。
   状态文件在 unix 上以 `0600` 写入（仅属主可读）。建议使用短时效、最小作用域的 token，
   并避免在多用户机器的共享目录里使用长期凭据。
+- **同一目录可多进程共用。** 状态文件的读-改-写用 `tasks.json.lock` 串行化（advisory 锁，进程退出即释放），
+  CLI、MCP 服务与 GUI 指向同一个 `--dir` 时不会互相覆盖任务列表。
 - **跨域重定向不带凭据。** 跟随跳转到不同主机时，`Authorization` 不会一起跟过去。
 - **`repo` 模式防目录穿越。** 拒绝绝对路径、`..`、空名与含 NUL 的路径。
 - **不执行下载内容。** 下载完成即结束：不解压、不打开、不运行。

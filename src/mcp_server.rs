@@ -223,7 +223,7 @@ impl DownloadMcpServer {
 }
 
 // Keep the version literal in sync with Cargo.toml (the macro rejects expressions).
-#[tool_handler(name = "hauler", version = "0.2.10",
+#[tool_handler(name = "hauler", version = "0.2.14",
     instructions = "High-performance agent-native downloader. Multi-connection Range download with automatic mirror routing, optional BitTorrent/magnet support, auth headers, aggregate bandwidth caps (max_speed), reliable completion detection, and structured JSON output. GitHub repository and archive URLs are automatically routed to fast per-file repo mode when passed to download_submit; use download_repo only when you need an explicit token, ref or subdirectory override. Use download_submit then download_wait.")]
 impl ServerHandler for DownloadMcpServer {}
 
@@ -244,4 +244,21 @@ pub async fn serve(work_dir: std::path::PathBuf) -> Result<()> {
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// `#[tool_handler]` only accepts a literal, so the version cannot be
+    /// `env!("CARGO_PKG_VERSION")`. This guard fails the build's test run the
+    /// moment the two drift apart - 0.2.11 through 0.2.13 all shipped reporting
+    /// 0.2.10 to every MCP client.
+    #[test]
+    fn mcp_version_matches_the_crate_version() {
+        let want = format!("version = \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(
+            include_str!("mcp_server.rs").contains(&want),
+            "MCP tool version is stale: expected {} in mcp_server.rs",
+            want
+        );
+    }
 }

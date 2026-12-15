@@ -204,6 +204,21 @@ fn truthy_env(name: &str) -> bool {
 #[derive(Debug)]
 struct PermanentIo(String);
 
+/// A source that cannot serve this task any more because the remote file
+/// changed under us: a 416, a 206 whose start/total does not match, a 200
+/// answering a ranged resume. Retrying the same request produces the same
+/// answer and only adds ~6 s of backoff before the user learns what happened.
+#[derive(Debug)]
+struct PermanentSource(String);
+
+impl std::fmt::Display for PermanentSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PermanentSource {}
+
 impl std::fmt::Display for PermanentIo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
@@ -239,8 +254,11 @@ type PrimedResponses = HashMap<String, (String, tokio::time::Instant, reqwest::R
 #[derive(Clone)]
 pub struct Engine {
     /// Swappable so a GUI settings change (proxy, TLS, page policy) takes effect
-    /// without restarting the process or losing the task list.
-    client: Arc<std::sync::RwLock<reqwest::Client>>,
+    /// without restarting the process or losing the task list. `None` for a
+    /// state-only engine (list/status/pause from the CLI): building a client
+    /// loads the native root store, which costs ~190 ms on macOS, and a command
+    /// that never opens a socket must not pay it.
+    client: Arc<std::sync::RwLock<Option<reqwest::Client>>>,
     /// The options the client was built from. `submit` reads `allow_html`;
     /// `diagnose` reports the proxy so a "why is it slow" answer is actionable.
     opts: Arc<std::sync::RwLock<ClientOptions>>,
@@ -309,6 +327,40 @@ struct Live {
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Advisory lock held for the read-merge-write in `persist`.
+///
+/// It is a separate `tasks.json.lock` file because the state file itself is
+/// replaced by `rename`. Locking is advisory and tied to the descriptor, so a
+/// crashed process releases it when the kernel closes the file - it cannot wedge
+/// the way a stale pid file would. Failure to lock is not fatal: the caller
+/// proceeds unlocked, which is the pre-lock behaviour.
+struct StateLock(std::fs::File);
+
+impl StateLock {
+    async fn acquire(dir: &Path) -> Option<Self> {
+        let path = dir.join("tasks.json.lock");
+        tokio::task::spawn_blocking(move || {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .ok()?;
+            f.lock().ok()?;
+            Some(Self(f))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Engine {
     /// Engine with the options stored in `settings.json` plus environment overrides.
     pub fn new(work_dir: PathBuf) -> Result<Self> {
@@ -316,10 +368,25 @@ impl Engine {
         Self::with_options(work_dir, opts)
     }
 
+    /// Engine for commands that only read or edit the task list.
+    ///
+    /// No HTTP client is built: `list`, `status`, `pause`, `cancel`, `remove`
+    /// and `wait` never open a socket, and on macOS building the client (native
+    /// root store) costs ~190 ms per invocation - the difference between a 20 ms
+    /// and a 200 ms CLI call.
+    pub fn state_only(work_dir: PathBuf) -> Result<Self> {
+        let opts = ClientOptions::from_settings(&work_dir);
+        Self::build(work_dir, opts, None)
+    }
+
     /// Engine with explicit network options (CLI flags win over settings).
     pub fn with_options(work_dir: PathBuf, opts: ClientOptions) -> Result<Self> {
-        std::fs::create_dir_all(&work_dir)?;
         let client = build_client(&opts, Duration::from_secs(15))?;
+        Self::build(work_dir, opts, Some(client))
+    }
+
+    fn build(work_dir: PathBuf, opts: ClientOptions, client: Option<reqwest::Client>) -> Result<Self> {
+        std::fs::create_dir_all(&work_dir)?;
         let state = Arc::new(Mutex::new(Self::load_state(&work_dir)));
         let stamp = StateStamp::of(&Self::state_path(&work_dir));
         let repo_archive = crate::settings::repo_archive_enabled(&work_dir);
@@ -358,12 +425,17 @@ impl Engine {
 
     /// A cheap handle to the current client (`reqwest::Client` is reference
     /// counted internally). Reading the lock per request keeps a settings change
-    /// from needing a process restart.
-    fn http(&self) -> reqwest::Client {
-        self.client
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// from needing a process restart. A state-only engine builds its client on
+    /// first use, so the cost lands on the command that actually downloads.
+    fn http(&self) -> Result<reqwest::Client> {
+        if let Some(c) = self.client.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Ok(c.clone());
+        }
+        let opts = self.opts.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let built = build_client(&opts, Duration::from_secs(15))?;
+        let mut slot = self.client.write().unwrap_or_else(|e| e.into_inner());
+        // Another task may have built it while we were waiting for the lock.
+        Ok(slot.get_or_insert(built).clone())
     }
 
     /// Swap proxy / TLS / page policy at runtime. The new client is built first,
@@ -371,7 +443,7 @@ impl Engine {
     /// whole GUI offline.
     pub fn reload_network(&self, opts: ClientOptions) -> Result<()> {
         let client = build_client(&opts, Duration::from_secs(15))?;
-        *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = Some(client);
         *self.opts.write().unwrap_or_else(|e| e.into_inner()) = opts;
         Ok(())
     }
@@ -399,22 +471,77 @@ impl Engine {
     /// a full disk or a hand-edit all land here, so keep the evidence and say so
     /// instead of pretending the file was empty.
     fn read_state_at(p: &Path) -> Vec<TaskMeta> {
-        match std::fs::read(p) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    let bak = p.with_extension("json.corrupt");
-                    let _ = std::fs::copy(p, &bak);
-                    warn!(
-                        error = %e, path = %p.display(), backup = %bak.display(),
-                        "task state file is not valid JSON; starting empty (the damaged copy is kept \
-                         next to it - downloads already on disk are unaffected)"
-                    );
-                    Vec::new()
-                }
-            },
-            Err(_) => Vec::new(),
+        let bytes = match std::fs::read(p) {
+            Ok(b) => b,
+            Err(_) => return Vec::new(),
+        };
+        if let Ok(v) = serde_json::from_slice::<Vec<TaskMeta>>(&bytes) {
+            return v;
         }
+        // Salvage instead of discarding everything because one byte is off. Two
+        // real cases: one damaged element (parse each element on its own) and a
+        // truncated tail (close the array at the last complete object). The
+        // download loop writes this file every second, so a crash mid-write is
+        // the likeliest corruption - and losing every task record over a torn
+        // last element is exactly what this file's design tries to avoid.
+        let salvage = |b: &[u8]| -> Option<Vec<TaskMeta>> {
+            let value = serde_json::from_slice::<serde_json::Value>(b).ok()?;
+            let serde_json::Value::Array(items) = value else { return None };
+            let tasks: Vec<TaskMeta> =
+                items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
+            Some(tasks)
+        };
+        // Try to close the array at the last *complete top-level object*. Scanning
+        // back for the last `}` is not enough: every task nests a `chunks` array,
+        // so that lands inside the object and the repair stays invalid.
+        let repaired = {
+            let mut ends = Vec::new();
+            let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+            for (i, &b) in bytes.iter().enumerate() {
+                if in_str {
+                    match b {
+                        b'\\' if !esc => esc = true,
+                        b'"' if !esc => in_str = false,
+                        _ => esc = false,
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'[' | b'{' => depth += 1,
+                    b']' | b'}' => {
+                        depth -= 1;
+                        if b == b'}' && depth == 1 {
+                            ends.push(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ends.into_iter().rev().find_map(|end| {
+                let mut closed = bytes[..end].to_vec();
+                closed.push(b']');
+                salvage(&closed).filter(|v| !v.is_empty())
+            })
+        };
+        let salvaged = salvage(&bytes).filter(|v| !v.is_empty()).or(repaired);
+        if let Some(tasks) = salvaged {
+            let bak = p.with_extension("json.corrupt");
+            let _ = std::fs::copy(p, &bak);
+            warn!(
+                tasks = tasks.len(), path = %p.display(), backup = %bak.display(),
+                "task state file is damaged; recovered the readable records"
+            );
+            return tasks;
+        }
+        let bak = p.with_extension("json.corrupt");
+        let _ = std::fs::copy(p, &bak);
+        warn!(
+            path = %p.display(), backup = %bak.display(),
+            "task state file is not valid JSON; starting empty (the damaged copy is kept \
+             next to it - downloads already on disk are unaffected)"
+        );
+        Vec::new()
     }
 
     /// Two processes share one `tasks.json`: an agent may be running a download
@@ -504,6 +631,11 @@ impl Engine {
     }
 
     async fn persist(&self) -> Result<()> {
+        // Hold the cross-process lock across read-merge-write. The rename below
+        // makes each write atomic, but the pair "read what others have, then
+        // merge and write" is not: two processes starting from the same snapshot
+        // both merge their own task and the second rename drops the first one's.
+        let _lock = StateLock::acquire(&self.work_dir).await;
         let mut state = self.state.lock().await;
         self.absorb_foreign(&mut state);
         // A tombstone only has to outlive the processes that may still hold the
@@ -518,7 +650,14 @@ impl Engine {
         // Unique per process: two writers sharing one temp name can rename a file
         // the other is still writing, leaving a truncated state file behind.
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        tokio::fs::write(&tmp, &bytes).await?;
+        {
+            let mut f = tokio::fs::File::create(&tmp).await?;
+            f.write_all(&bytes).await?;
+            // Durability, not just atomicity: rename orders the name, not the
+            // bytes. Without this a power loss can leave a zero-length state
+            // file where the task list used to be.
+            f.sync_all().await?;
+        }
         // Task metadata may carry Authorization headers; keep it owner-only.
         #[cfg(unix)]
         {
@@ -941,7 +1080,7 @@ impl Engine {
         const MAX_PROBE_ATTEMPTS: u32 = 3;
         let mut attempt = 0u32;
         loop {
-            let req = Self::apply_headers(self.http().get(url), headers)
+            let req = Self::apply_headers(self.http()?.get(url), headers)
                 .header(reqwest::header::RANGE, "bytes=0-");
             let resp = match timeout(REQUEST_TIMEOUT, req.send()).await {
                 Ok(Ok(resp)) => resp,
@@ -1409,13 +1548,26 @@ impl Engine {
         self.sync().await;
         let meta = self.find(id).await.ok_or_else(|| anyhow!("task not found: {}", id))?;
         if meta.status == TaskStatus::Complete {
-            // A `complete` record whose file has been deleted or moved must not
-            // short-circuit: the user is asking for the file, not for the note
-            // that it once existed.
-            if Path::new(&meta.output).exists() {
+            // A `complete` record whose file has been deleted, moved or truncated
+            // must not short-circuit: the user is asking for the file, not for
+            // the note that it once existed. Checking the size (not just
+            // existence) closes the case where a crash or another program cut
+            // the file short and `status` still advertised a full download.
+            let intact = match std::fs::metadata(&meta.output) {
+                Ok(m) => {
+                    !(meta.kind == TaskKind::Http
+                        && meta.length_known
+                        && meta.total_len.is_some_and(|t| m.len() != t))
+                }
+                Err(_) => false,
+            };
+            if intact {
                 return Ok(meta);
             }
-            info!(task_id = %id, path = %meta.output, "output missing; re-downloading completed task");
+            info!(
+                task_id = %id, path = %meta.output,
+                "output missing or truncated; re-downloading completed task"
+            );
             self.reset_progress(id).await?;
         }
 
@@ -1627,6 +1779,18 @@ impl Engine {
             );
             return Err(self.fail(id, msg).await);
         }
+        // The size check proves what the filesystem reports, not what the device
+        // holds: a power loss after `complete` must not leave a short file. One
+        // fsync per task is cheap next to a transfer, and a filesystem that does
+        // not support it only costs a warning.
+        match tokio::fs::File::open(&out_path).await {
+            Ok(f) => {
+                if let Err(e) = f.sync_all().await {
+                    warn!(task_id = %id, error = %e, "fsync before complete failed");
+                }
+            }
+            Err(e) => warn!(task_id = %id, error = %e, "reopen before fsync failed"),
+        }
         let checksum_passed = if let Some(expected) = &meta.sha256 {
             let actual = match compute_sha256(&out_path).await {
                 Ok(a) => a,
@@ -1760,6 +1924,10 @@ impl Engine {
                         warn!(chunk = idx, error = %e, "permanent IO failure; not retrying");
                         return Err(e);
                     }
+                    if e.downcast_ref::<PermanentSource>().is_some() {
+                        warn!(chunk = idx, error = %e, "source changed upstream; not retrying");
+                        return Err(e);
+                    }
                     if attempt == MAX_CHUNK_RETRIES {
                         return Err(anyhow!("chunk {} failed after {} retries: {}", idx, attempt, e));
                     }
@@ -1830,6 +1998,9 @@ impl Engine {
 
         let streaming = chunk.end == u64::MAX; // unknown-length stream
         let mut last_err = None;
+        // True when the newest failure means "the remote file is not the one this
+        // task started with". Such an error is identical on every retry.
+        let mut permanent = false;
         // Start each chunk on a different byte-identical mirror so they pull in parallel
         // instead of all queueing behind the single "fastest" one. Every chunk still walks
         // the whole list, so a dead mirror just costs one failure. A retry after a
@@ -1852,7 +2023,7 @@ impl Engine {
             // that a fresh request would cost - the entire saving for a small file.
             let primed = self.take_primed(task_id, cand, resume_at).await;
             let is_primed = primed.is_some();
-            let mut req = Self::apply_headers(self.http().get(cand), &self.headers_for(&meta, cand));
+            let mut req = Self::apply_headers(self.http()?.get(cand), &self.headers_for(&meta, cand));
             if streaming {
                 // Ask for the tail. A server that ignores Range answers 200 and resends
                 // the whole body - that case is handled below, never blindly appended.
@@ -1901,13 +2072,13 @@ impl Engine {
                 // i.e. the file shrank. Retrying other mirrors would produce the
                 // same answer, and the generic "all candidates failed" message
                 // hides the real cause.
-                bail!(
+                return Err(anyhow::Error::new(PermanentSource(format!(
                     "HTTP 416 for bytes {}-{}: the file on the server is shorter \
                      than the partial download - it changed upstream, delete the \
                      file and submit again",
                     chunk.start + chunk.downloaded,
                     chunk.end
-                );
+                ))));
             }
             if status == reqwest::StatusCode::NO_CONTENT
                 || status == reqwest::StatusCode::RESET_CONTENT
@@ -1976,6 +2147,7 @@ impl Engine {
                                 start,
                                 resume_at
                             ));
+                            permanent = true;
                             continue;
                         }
                         if let Some(known) = meta.total_len.filter(|&t| t > 0) {
@@ -1989,6 +2161,7 @@ impl Engine {
                                         reported,
                                         known
                                     ));
+                                    permanent = true;
                                     continue;
                                 }
                                 // `bytes A-B/*` proves neither the length nor that this
@@ -2002,6 +2175,7 @@ impl Engine {
                                         cand,
                                         known
                                     ));
+                                    permanent = true;
                                     continue;
                                 }
                                 _ => {}
@@ -2022,6 +2196,7 @@ impl Engine {
                             cand,
                             resume_at
                         ));
+                        permanent = true;
                         continue;
                     }
                 }
@@ -2048,6 +2223,7 @@ impl Engine {
                     cand,
                     resume_at
                 ));
+                permanent = true;
                 continue;
             };
 
@@ -2079,7 +2255,7 @@ impl Engine {
                         Ok(Some(Err(e))) => {
                             warn!(chunk = idx, url = %cand, error = ?e, "stream read failed, will retry");
                             let _ = out.flush().await;
-                            bail!("stream error on chunk {}: {:?}", idx, e);
+                            bail!("stream error on chunk {}: {}", idx, e);
                         }
                         Ok(None) => break,
                         Err(_) => {
@@ -2209,7 +2385,11 @@ impl Engine {
             }
             return Ok(());
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("all candidates failed for chunk {}", idx)))
+        match last_err {
+            Some(e) if permanent => Err(anyhow::Error::new(PermanentSource(e.to_string()))),
+            Some(e) => Err(e),
+            None => Err(anyhow!("all candidates failed for chunk {}", idx)),
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -2558,6 +2738,30 @@ mod tests {
             serde_json::to_vec_pretty(&tasks).unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_engines_writing_at_once_keep_both_task_lists() {
+        // An agent's MCP server and a CLI `submit` share one directory. Both
+        // rewrite the whole file every second; without the lock each merge
+        // starts from its own snapshot and one of them loses its task.
+        let dir = tmp_dir("concurrent-persist");
+        let a = Engine::new(dir.clone()).unwrap();
+        let b = Engine::new(dir.clone()).unwrap();
+        for i in 0..10 {
+            let (ra, rb) = tokio::join!(
+                a.upsert(meta(&format!("a{}", i), TaskStatus::Pending, 0, 0)),
+                b.upsert(meta(&format!("b{}", i), TaskStatus::Pending, 0, 0)),
+            );
+            ra.unwrap();
+            rb.unwrap();
+        }
+        let mut ids: Vec<String> =
+            Engine::load_state(&dir).into_iter().map(|t| t.task_id).collect();
+        ids.sort();
+        assert_eq!(ids.len(), 20, "every task from both processes must survive: {:?}", ids);
+        assert!(ids.iter().any(|i| i == "a9"), "{:?}", ids);
+        assert!(ids.iter().any(|i| i == "b9"), "{:?}", ids);
     }
 
     #[tokio::test]
@@ -2979,6 +3183,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_complete_task_whose_file_shrank_is_fetched_again() {
+        // `complete` describes a moment in the past. If the file was truncated
+        // afterwards (a crash, another program, a cleanup script), answering
+        // "already done" hands the caller a half file with a success status.
+        let base = serve(|req| {
+            let (start, _) = range_of(req).unwrap_or((0, None));
+            ranged(start, 4095, 4096, &vec![b'z'; 4096][(start as usize)..], "v1")
+        })
+        .await;
+        let dir = tmp_dir("complete-truncated");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let out = dir.join("z.bin");
+        let m = engine
+            .submit(&base, out.to_str().unwrap(), vec![base.clone()], Some(2), None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(engine.start(&m.task_id).await.unwrap().status, TaskStatus::Complete);
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 4096);
+
+        let f = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+        f.set_len(1024).unwrap();
+        drop(f);
+
+        let again = engine.start(&m.task_id).await.unwrap();
+        assert_eq!(again.status, TaskStatus::Complete);
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().len(),
+            4096,
+            "a truncated complete task must be downloaded again, not reported as complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_state_file_keeps_the_records_that_still_parse() {
+        // The state file is rewritten every second while a transfer runs, so a
+        // crash can tear the tail. One bad element must not cost every other
+        // task record - that is what the salvage pass is for.
+        let dir = tmp_dir("salvage-state");
+        let path = Engine::state_path(&dir);
+        let a = meta("keep-me", TaskStatus::Pending, 0, 0);
+        let b = meta("torn", TaskStatus::Pending, 0, 0);
+        let mut json = serde_json::to_string(&vec![a.clone()]).unwrap();
+        // Append a syntactically broken second element, then close the array.
+        json.pop();
+        json.push_str(",{\"task_id\":42}]");
+        std::fs::write(&path, &json).unwrap();
+
+        let engine = Engine::new(dir.clone()).unwrap();
+        let ids: Vec<String> = engine.list().await.into_iter().map(|t| t.task_id).collect();
+        assert_eq!(ids, vec!["keep-me".to_string()], "the readable record must survive");
+
+        // A truncated tail (no closing bracket) is repaired the same way.
+        let mut cut = serde_json::to_string(&vec![a, b]).unwrap();
+        cut.truncate(cut.rfind(',').unwrap());
+        std::fs::write(&path, &cut).unwrap();
+        let ids: Vec<String> =
+            Engine::load_state(&dir).into_iter().map(|t| t.task_id).collect();
+        assert_eq!(ids, vec!["keep-me".to_string()]);
+    }
+
+    #[tokio::test]
     async fn a_corrupt_state_file_does_not_wipe_the_task_list() {
         // A truncated write, a full disk or a hand-edit leaves invalid JSON. The
         // old parser turned that into "no tasks", and the next persist then wrote
@@ -3338,7 +3603,13 @@ mod tests {
 
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(bytes.len() as u64, TOTAL);
-        assert!(bytes[..HALF].iter().all(|b| *b == b'a'), "chunk 0 bytes are intact");
+        // A permanent error now aborts at once instead of burning five backoffs,
+        // so chunk 0 may be cancelled mid-write; what must never happen is a byte
+        // of the misplaced body landing in chunk 1.
+        assert!(
+            bytes[..HALF].iter().all(|b| *b == b'a' || *b == 0),
+            "chunk 0 must only ever hold its own bytes"
+        );
         assert!(
             bytes[HALF..].iter().all(|b| *b == 0),
             "the misplaced body was written into chunk 1"

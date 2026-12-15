@@ -295,7 +295,18 @@ impl Cli {
             return Ok(());
         }
 
-        let app = App::new_with(work_dir.clone(), self.client_options(&work_dir))?;
+        // Commands that only read or edit the task list must not pay for an HTTP
+        // client: on macOS the native root store costs ~190 ms per invocation,
+        // and a `list` that opens no socket should stay at process start cost.
+        let needs_network = matches!(
+            self.command,
+            Commands::Submit { .. } | Commands::Start { .. } | Commands::Repo { .. }
+        );
+        let app = if needs_network {
+            App::new_with(work_dir.clone(), self.client_options(&work_dir))?
+        } else {
+            App::new_state_only(work_dir.clone())?
+        };
 
         match self.command {
             Commands::Install { .. } => {
