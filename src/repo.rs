@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -53,7 +53,7 @@ const MAX_FILE_RETRIES: u32 = 3;
 /// that made the small files fast.
 const CHUNK_THRESHOLD: u64 = 8 * 1024 * 1024;
 const CHUNK_UNIT: u64 = 4 * 1024 * 1024;
-const MAX_INTRA_FILE_CHUNKS: usize = 6;
+const MAX_INTRA_FILE_CHUNKS: usize = 16;
 const PART_SUFFIX: &str = ".hauler-part";
 
 /// Files at or above this count make a run RTT-bound: one request per file
@@ -228,7 +228,13 @@ pub fn route(raw: &str) -> Option<RepoRef> {
             return None;
         }
         let git_ref = if let Some(pos) = segs.iter().position(|x| *x == "refs") {
-            segs.get(pos + 2).map(|x| x.to_string())
+            // Branch names may contain '/': /refs/heads/feature/x is one ref,
+            // not just the "feature" prefix.
+            if segs.len() > pos + 2 {
+                Some(segs[pos + 2..].join("/"))
+            } else {
+                None
+            }
         } else {
             segs.get(3).map(|x| x.to_string())
         };
@@ -587,6 +593,62 @@ impl GhClient {
         r
     }
 
+    /// Send an API request with bounded retries: transient statuses
+    /// (408/429/5xx) are retried with the server's `Retry-After` (capped at
+    /// 10 s), transport errors and timeouts with exponential backoff. A single
+    /// 502 used to abort an entire repository download.
+    async fn send_with_retry<F>(&self, what: &str, build: F) -> Result<reqwest::Response>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut attempt = 0u32;
+        loop {
+            let wait = match timeout(Duration::from_secs(45), build().send()).await {
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    let transient = status.as_u16() == 408
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status.is_server_error();
+                    if transient && attempt + 1 < MAX_ATTEMPTS {
+                        let wait = retry_after_header(&resp)
+                            .unwrap_or_else(|| Duration::from_millis(400 << attempt))
+                            .min(Duration::from_secs(10));
+                        warn!(
+                            what, status = status.as_u16(), attempt = attempt + 1,
+                            "GitHub API transient failure, retrying in {:?}", wait
+                        );
+                        Some(wait)
+                    } else {
+                        return Ok(resp);
+                    }
+                }
+                Ok(Err(e)) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        let wait = Duration::from_millis(400 << attempt);
+                        warn!(what, error = %e, attempt = attempt + 1, "GitHub API request failed, retrying in {:?}", wait);
+                        Some(wait)
+                    } else {
+                        return Err(e).with_context(|| format!("GitHub API request failed ({})", what));
+                    }
+                }
+                Err(_) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        let wait = Duration::from_millis(400 << attempt);
+                        warn!(what, attempt = attempt + 1, "GitHub API timed out, retrying in {:?}", wait);
+                        Some(wait)
+                    } else {
+                        bail!("GitHub API timed out ({})", what);
+                    }
+                }
+            };
+            attempt += 1;
+            if let Some(w) = wait {
+                tokio::time::sleep(w).await;
+            }
+        }
+    }
+
     async fn resolve_commit(&self, r: &RepoRef) -> Result<String> {
         if let Some(g) = &r.git_ref {
             // A full 40-hex ref is already a commit id; skip an API round-trip.
@@ -596,9 +658,7 @@ impl GhClient {
         }
         let which = r.git_ref.clone().unwrap_or_else(|| "HEAD".to_string());
         let url = format!("/repos/{}/{}/commits/{}", r.owner, r.repo, encode_path(&which));
-        let resp = timeout(Duration::from_secs(60), self.api(&url).send())
-            .await
-            .context("resolve commit timed out")??;
+        let resp = self.send_with_retry("resolve commit", || self.api(&url)).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -684,9 +744,7 @@ impl GhClient {
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str, r: &RepoRef) -> Result<T> {
-        let resp = timeout(Duration::from_secs(90), self.api(path).send())
-            .await
-            .context("GitHub API timed out")??;
+        let resp = self.send_with_retry(path, || self.api(path)).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -720,6 +778,31 @@ impl GhClient {
     fn raw_url(&self, r: &RepoRef, commit: &str, path: &str) -> String {
         format!("{}/{}/{}/{}/{}", RAW_BASE, r.owner, r.repo, commit, encode_path(path))
     }
+}
+
+/// `Retry-After` as delta-seconds (the HTTP-date form is rare on raw hosts;
+/// treating it as absent falls back to the caller's exponential backoff).
+fn retry_after_header(resp: &reqwest::Response) -> Option<Duration> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// Start byte of a `Content-Range: bytes <start>-<end>/<total>` header.
+fn content_range_start(resp: &reqwest::Response) -> Option<u64> {
+    let v = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?.trim();
+    let (unit, rest) = v.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, _total) = rest.trim().split_once('/')?;
+    let (start, _end) = range.trim().split_once('-')?;
+    start.trim().parse().ok()
 }
 
 // ------------------------------------------------------------------ the driver
@@ -1002,13 +1085,25 @@ async fn handle_file(
         }
     }
 
-    let url = gh.raw_url(repo_ref, commit, &blob.path);
+    let origin = gh.raw_url(repo_ref, commit, &blob.path);
+    // Public blobs may rotate through raw mirrors (gh-proxy) on retry; a token
+    // is never sent to a third-party mirror, so authenticated fetches stay on
+    // the origin only.
+    let raw_candidates = if gh.token.is_some() {
+        vec![origin.clone()]
+    } else {
+        let mut c = crate::mirrors::candidates(&origin);
+        // `candidates` always ends with the origin; keep that order.
+        c.retain(|u| !u.is_empty());
+        c
+    };
     let mut last_err = String::new();
     for attempt in 1..=MAX_FILE_RETRIES {
+        let url = &raw_candidates[(attempt as usize - 1) % raw_candidates.len()];
         let fetched = if blob.size >= CHUNK_THRESHOLD {
-            fetch_chunked(gh, &url, &target, blob, limiter, progress.clone()).await
+            fetch_chunked(gh, url, &target, blob, limiter, progress.clone()).await
         } else {
-            fetch_one(gh, &url, &target, blob, limiter, &progress).await
+            fetch_one(gh, url, &target, blob, limiter, &progress).await
         };
         match fetched {
             Ok(_) => {
@@ -1071,6 +1166,23 @@ async fn fetch_one(
     if status == reqwest::StatusCode::NOT_FOUND {
         bail!("404 from raw host (file may be a git-lfs pointer or deleted)");
     }
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+        // Our partial no longer fits what the server holds; drop it so the
+        // retry starts from byte 0.
+        let _ = tokio::fs::remove_file(&part).await;
+        bail!("HTTP 416 from raw host; discarded partial and restarted");
+    }
+    if status.as_u16() == 408
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+    {
+        // Honour the server's pacing; handle_file then retries (possibly on
+        // another mirror) instead of burning its retries in milliseconds.
+        if let Some(wait) = retry_after_header(&resp) {
+            tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+        }
+        bail!("HTTP {} from raw host (transient)", status);
+    }
     if !status.is_success() {
         bail!("HTTP {} from raw host", status);
     }
@@ -1079,6 +1191,18 @@ async fn fetch_one(
     // starts at byte 0, so the partial file must be discarded or the tail is
     // corrupted. Same class of bug as the streaming-resume fix in engine.rs.
     let (start, mode) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        if have > 0 {
+            match content_range_start(&resp) {
+                Some(s) if s == have => {}
+                other => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    bail!(
+                        "206 from raw host starts at {:?} but this partial resumes at {}; refusing to splice",
+                        other, have
+                    );
+                }
+            }
+        }
         (have, tokio::fs::OpenOptions::new().append(true).open(&part).await?)
     } else {
         (0u64, {
@@ -1201,35 +1325,50 @@ async fn fetch_chunked(
         return Err(anyhow!("{}", errs.join("; ")));
     }
 
-    // Assemble in index order.
+    // Assemble in index order and hash the same bytes in one pass. The old
+    // code copied every part into `base` and then re-read the whole file for
+    // SHA-1 - a second full-size read on multi-hundred-MiB blobs.
+    let mut hasher = Sha1::new();
+    // Git blob id commits to the length up front; `blob.size` is the expected
+    // length, and a mismatch is caught below by comparing total_written too.
+    hasher.update(format!("blob {}\0", blob.size).as_bytes());
     let mut out = tokio::fs::File::create(&base).await?;
     let mut total_written = 0u64;
     let mut i = 0usize;
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let tmp = PathBuf::from(format!("{}.{}", base.display(), i));
         if !tmp.exists() {
             break;
         }
         let mut src = tokio::fs::File::open(&tmp).await?;
-        total_written += tokio::io::copy(&mut src, &mut out).await?;
+        loop {
+            let n = src.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n]).await?;
+            total_written += n as u64;
+        }
         drop(src);
         i += 1;
     }
-    let _ = total_written;
     out.flush().await?;
+    out.sync_all().await.ok();
     // Windows refuses to rename a file that is still open.
     drop(out);
 
-    let (sha, len) = file_git_sha1(&base).await.context("hashing assembled file")?;
+    let sha = format!("{:x}", hasher.finalize());
+    let len = total_written;
     if sha != blob.sha || len != blob.size {
         for j in 0..i {
             let _ = tokio::fs::remove_file(PathBuf::from(format!("{}.{}", base.display(), j))).await;
         }
         let _ = tokio::fs::remove_file(&base).await;
         bail!(
-            "assembled file mismatch: wrote {} bytes, {} on disk, expected {}; sha1 {} vs git {}",
+            "assembled file mismatch: wrote {} bytes, expected {}; sha1 {} vs git {}",
             total_written,
-            len,
             blob.size,
             &sha[..12.min(sha.len())],
             &blob.sha[..12.min(blob.sha.len())]
@@ -1272,12 +1411,35 @@ async fn fetch_range(
     }
     let resp = timeout(FILE_TIMEOUT, req.send()).await.context("range request timed out")??;
     let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.as_u16() == 408
+        || status.is_server_error()
+    {
+        // Keep the partial; the next retry resumes from `from` after the wait.
+        if let Some(wait) = retry_after_header(&resp) {
+            tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+        }
+        bail!("HTTP {} on range {}-{} (transient)", status, from, end);
+    }
     if status != reqwest::StatusCode::PARTIAL_CONTENT {
         // 200 means Range was ignored: the body starts at byte 0, so appending it
         // here would corrupt this chunk. Drop what we have and fail so the retry
         // starts clean (identical reasoning to the streaming-resume fix in engine.rs).
         let _ = tokio::fs::remove_file(tmp).await;
         bail!("expected 206, got {} (Range not honoured)", status);
+    }
+    // A 206 must start exactly where we asked. A proxy or stale mirror that
+    // answers with bytes from another offset would be concatenated into the
+    // wrong place, and the final sha1 check cannot tell which chunk was bad.
+    match content_range_start(&resp) {
+        Some(s) if s == from => {}
+        other => {
+            let _ = tokio::fs::remove_file(tmp).await;
+            bail!(
+                "206 Content-Range starts at {:?} but {}-{} was requested; refusing to splice",
+                other, from, end
+            );
+        }
     }
 
     let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(tmp).await?;
@@ -1373,7 +1535,16 @@ async fn fetch_archive(
     stop: &AtomicBool,
 ) -> Result<ArchivePass> {
     let part = dest.join(ARCHIVE_PART);
-    let url = format!("https://codeload.github.com/{}/{}/tar.gz/{}", r.owner, r.repo, commit);
+    let origin = format!("https://codeload.github.com/{}/{}/tar.gz/{}", r.owner, r.repo, commit);
+    // codeload has working gh-proxy mirrors (see mirrors::MIRROR_RULES). Use
+    // them when no token is involved; a private repo's token must never be
+    // sent to a third-party proxy, so authenticated archives stay on origin.
+    let candidates: Vec<String> = if gh.token.is_some() {
+        vec![origin.clone()]
+    } else {
+        crate::mirrors::candidates(&origin)
+    };
+    let attempts = ARCHIVE_ATTEMPTS.max(candidates.len() as u32);
     // repo-root path -> (blob sha, size, path under dest)
     let expected: HashMap<String, (String, u64, String)> = blobs
         .iter()
@@ -1381,11 +1552,13 @@ async fn fetch_archive(
         .collect();
 
     let mut last = String::new();
-    for attempt in 1..=ARCHIVE_ATTEMPTS {
+    for attempt in 1..=attempts {
         if stop.load(Ordering::Relaxed) {
             bail!("stopped: task is no longer active");
         }
-        match download_archive(&gh.client, &gh.token, &url, &part, limiter, &progress, stop).await {
+        let url = &candidates[(attempt as usize - 1) % candidates.len()];
+        let token = if *url == origin { &gh.token } else { &None };
+        match download_archive(&gh.client, token, url, &part, limiter, &progress, stop).await {
             Ok(pulled) => {
                 let part_path = part.clone();
                 let dest_path = dest.to_path_buf();
@@ -1397,21 +1570,24 @@ async fn fetch_archive(
                 .await
                 .context("archive extraction panicked")??;
                 let _ = tokio::fs::remove_file(&part).await;
-                info!(pulled, verified = pass.verified, bytes = pass.bytes, "archive stream landed");
+                info!(url = %url, pulled, verified = pass.verified, bytes = pass.bytes, "archive stream landed");
                 return Ok(pass);
             }
             Err(e) => {
                 last = format!("{:#}", e);
                 warn!(attempt, url = %url, "archive attempt failed: {}", last);
                 let _ = tokio::fs::remove_file(&part).await;
-                // A slow stream is a verdict, not a hiccup: retrying the same
-                // single connection only doubles the time lost before the
-                // per-file pass gets its turn.
-                if last.contains("too slow") || last.contains("exceeded") {
+                // A slow stream is a verdict on THIS candidate: with mirrors we
+                // try the next one, with origin only we stop immediately (the
+                // per-file pass is waiting and retrying a slow line just doubles
+                // the time lost).
+                let verdict = last.contains("too slow") || last.contains("exceeded");
+                if verdict && candidates.len() == 1 {
                     break;
                 }
-                if attempt < ARCHIVE_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                if attempt < attempts {
+                    let wait = if verdict { 200 } else { 400 * attempt as u64 };
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
                 }
             }
         }
@@ -1926,5 +2102,17 @@ mod tests {
         let (sha, len) = file_git_sha1(&path).await.unwrap();
         assert_eq!(len, body.len() as u64);
         assert_eq!(sha, git_blob_sha1(body.len() as u64, &body));
+    }
+
+    #[test]
+    fn codeload_refs_keep_slashes_in_branch_names() {
+        let r = route("https://codeload.github.com/o/r/zip/refs/heads/feature/x").unwrap();
+        assert_eq!(r.owner, "o");
+        assert_eq!(r.repo, "r");
+        assert_eq!(r.git_ref.as_deref(), Some("feature/x"));
+        assert!(r.subdir.is_none());
+
+        let r = route("https://codeload.github.com/o/r/tar.gz/refs/tags/v1.2.3").unwrap();
+        assert_eq!(r.git_ref.as_deref(), Some("v1.2.3"));
     }
 }

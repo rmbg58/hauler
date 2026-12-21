@@ -39,8 +39,26 @@ pub static MIRROR_RULES: &[MirrorRule] = &[
         ],
     },
     MirrorRule {
+        // The wheel bodies live on files.pythonhosted.org; pypi.org only 301s
+        // there. Without this rule a PyPI download never touched a mirror.
+        host_suffix: "files.pythonhosted.org",
+        rewrites: &[
+            "https://mirrors.aliyun.com/pypi/{rest}",
+            "https://pypi.tuna.tsinghua.edu.cn/{rest}",
+        ],
+    },
+    MirrorRule {
         host_suffix: "pypi.org",
         rewrites: &["https://pypi.tuna.tsinghua.edu.cn/{rest}"],
+    },
+    MirrorRule {
+        // raw.githubusercontent.com hosts the GitHub file layer of repo mode and
+        // many direct asset links. gh-proxy mirrors it with Range support.
+        host_suffix: "raw.githubusercontent.com",
+        rewrites: &[
+            "https://gh-proxy.com/https://raw.githubusercontent.com/{rest}",
+            "https://hk.gh-proxy.com/https://raw.githubusercontent.com/{rest}",
+        ],
     },
     MirrorRule {
         host_suffix: "registry.npmjs.org",
@@ -119,5 +137,34 @@ mod tests {
         let url = "https://example.com/a.bin";
         let c = candidates(url);
         assert_eq!(c, vec![url.to_string()]);
+    }
+
+    #[test]
+    fn pythonhosted_uses_pypi_mirrors_then_original() {
+        let url = "https://files.pythonhosted.org/packages/ab/cd/pkg-1.0.whl";
+        let c = candidates(url);
+        assert_eq!(c.len(), 3);
+        assert_eq!(
+            c[0],
+            "https://mirrors.aliyun.com/pypi/packages/ab/cd/pkg-1.0.whl"
+        );
+        assert_eq!(
+            c[1],
+            "https://pypi.tuna.tsinghua.edu.cn/packages/ab/cd/pkg-1.0.whl"
+        );
+        assert_eq!(c.last().unwrap(), url);
+    }
+
+    #[test]
+    fn raw_github_uses_gh_proxy_then_original() {
+        let url = "https://raw.githubusercontent.com/o/r/main/README.md";
+        let c = candidates(url);
+        assert_eq!(c.len(), 3);
+        assert_eq!(
+            c[0],
+            "https://gh-proxy.com/https://raw.githubusercontent.com/o/r/main/README.md"
+        );
+        assert!(c[1].starts_with("https://hk.gh-proxy.com/"));
+        assert_eq!(c.last().unwrap(), url);
     }
 }

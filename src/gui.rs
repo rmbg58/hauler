@@ -1198,6 +1198,7 @@ impl DownloadGui {
                         headers.clone(),
                         cap,
                         false,
+                        false,
                     )
                     .await
                 {

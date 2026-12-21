@@ -22,12 +22,15 @@ use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 use tracing::{info, warn};
 
-const DEFAULT_CONNECTIONS: usize = 8;
 // Cross-border links throttle per connection (measured ~16 KiB/s each on a
 // congested proxy, scaling linearly to 32+ connections). Capping at 16 threw
 // away 4x of achievable bandwidth, so the hard ceiling is now much higher.
 const MAX_CONNECTIONS: usize = 64;
-const MIN_CHUNK_SIZE: u64 = 1024 * 1024; // 1 MiB (aria2 -k 20M pitfall avoided)
+// 512 KiB: with 1 MiB a 4.9 MB release asset could use at most 4 connections
+// and a 16 MB file 15, no matter how many the user asked for. 512 KiB still
+// avoids sliver overhead (a 3 MiB file never gets 48 KiB pieces) while letting
+// a 5 MB file actually use 9 connections and a 16 MB file 31.
+const MIN_CHUNK_SIZE: u64 = 512 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Max silence between two body chunks before the transfer is considered dead.
 /// Without this a peer that keeps the socket open but stops sending (a stalled
@@ -46,10 +49,30 @@ const TOMBSTONE_RETENTION_SECS: u64 = 30 * 24 * 3600;
 /// error because it travels up through `?`, but it is not a failure and must not
 /// consume the retry budget or colour the task red.
 const HALTED: &str = "hauler: transfer halted";
+
+/// Completes as soon as `flag` is set, polling at 50 ms. Used to interrupt a
+/// rate-limiter wait when the task is paused or another worker failed.
+async fn wait_flagged(flag: &std::sync::atomic::AtomicBool) {
+    loop {
+        if flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 /// How long `submit` keeps listening for the other candidates after the first
 /// one answered. Long enough to rank a mirror that is only slightly slower,
 /// short enough that one dead mirror cannot hold up the task.
 const PROBE_GRACE: Duration = Duration::from_millis(400);
+/// Total budget for probing every candidate of one task. A host that accepts
+/// the TCP connection and never answers used to cost 3 x 60 s + backoff per
+/// candidate (measured 181 s for one URL); submit/refresh must stay bounded.
+const PROBE_DEADLINE: Duration = Duration::from_secs(15);
+/// When the first usable answer does not support Range, wait this much longer
+/// for a range-capable source before committing the task to one connection.
+const PROBE_UPGRADE_GRACE: Duration = Duration::from_millis(900);
+/// Cap on the remote-change check before resuming: one probe, not a retry storm.
+const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A response opened by `submit` and not yet consumed by `start` is only good
 /// for this long; after that the server may have closed it.
 const PRIMED_TTL: Duration = Duration::from_secs(30);
@@ -58,7 +81,14 @@ const PRIMED_TTL: Duration = Duration::from_secs(30);
 /// goes quiet for this long is almost always dead. Doubled on every stall of
 /// the same chunk (see `stall_timeout`), so a merely jittery link gets its old
 /// patience back after a false alarm.
-const STALL_FLOOR: Duration = Duration::from_secs(3);
+///
+/// 8 s, not 3 s: with 16 Range connections sharing one cross-border link, a
+/// chunk's next TCP segment routinely waits 3-4 s behind queued data from the
+/// other chunks while the task as a whole is progressing. The 3 s floor
+/// declared those healthy peers dead and tore down their connections (measured:
+/// 3 of 15 chunks on a 16 MB GitHub asset). A genuinely dead peer still gets
+/// retried, just 5 s later, and a mid-body retry resumes from its offset.
+const STALL_FLOOR: Duration = Duration::from_secs(8);
 /// Longest silence ever tolerated, whatever the retry count: the previous
 /// fixed 60 s limit, now the ceiling instead of the floor.
 const STALL_CEILING: Duration = READ_IDLE_TIMEOUT;
@@ -95,6 +125,24 @@ impl SourceInfo {
         matches!(self.content_type.as_deref(), Some("text/html" | "application/xhtml+xml"))
             && !self.attachment
     }
+}
+
+/// Outcome of racing every candidate URL through `open_source`.
+struct ProbeOutcome {
+    chosen_url: String,
+    chosen: SourceInfo,
+    /// The still-unread body of `chosen` (opened at byte 0), kept so the first
+    /// chunk starts without paying for another round trip.
+    body: Option<reqwest::Response>,
+    /// Other candidates that answered, fastest first, chosen excluded.
+    ranked: Vec<(String, SourceInfo)>,
+}
+
+/// Result of the remote-change check before resuming.
+enum ResumeCheck {
+    Valid,
+    Changed,
+    Unknown,
 }
 
 /// Network-layer options every request shares. Built from `settings.json`, then
@@ -324,6 +372,11 @@ struct Live {
     running: std::collections::HashSet<String>,
     /// Bytes already counted at the previous checkpoint, per running task.
     last: std::collections::HashMap<String, (u64, tokio::time::Instant)>,
+    /// Per-task halt switch shared with this process's HTTP workers. The
+    /// checkpoint loop sets it when a pause/cancel appears (from this or
+    /// another process) so a worker sleeping in the rate limiter wakes in
+    /// ~50 ms instead of waiting out the bucket backlog.
+    halt: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -356,6 +409,44 @@ impl StateLock {
 }
 
 impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Exclusive, crash-safe ownership of one task's transfer.
+///
+/// Two processes writing the same output file at once corrupt the bytes and
+/// double the bandwidth. A per-task advisory lock makes "only one writer" a
+/// kernel guarantee: when the owner dies for any reason (kill -9, crash) the
+/// descriptor closes and the lock is released immediately, so a stale `active`
+/// record can never wedge the task.
+struct TaskLease(std::fs::File);
+
+impl TaskLease {
+    async fn acquire(dir: &Path, id: &str) -> Option<Self> {
+        let lock_dir = dir.join(".task-locks");
+        let name = format!("{}.lock", id);
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&lock_dir).ok()?;
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock_dir.join(name))
+                .ok()?;
+            match f.try_lock() {
+                Ok(()) => Some(Self(f)),
+                Err(_) => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+impl Drop for TaskLease {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
@@ -602,6 +693,9 @@ impl Engine {
                         m.status = d.status;
                         m.status_seq = d.status_seq;
                         m.error = d.error;
+                        m.heartbeat_at = d.heartbeat_at;
+                        m.active_pid = d.active_pid;
+                        m.updated_at = d.updated_at;
                         // A removal from another process must survive our next
                         // write; otherwise a long-running GUI resurrects it.
                         m.removed_at = d.removed_at;
@@ -681,8 +775,17 @@ impl Engine {
         if t.status != s {
             t.status_seq = t.status_seq.wrapping_add(1);
         }
+        let now = Self::now();
+        t.updated_at = now;
+        if s == TaskStatus::Active {
+            // Liveness for other processes: who is writing, and since when.
+            t.heartbeat_at = Some(now);
+            t.active_pid = Some(std::process::id());
+        } else {
+            t.heartbeat_at = None;
+            t.active_pid = None;
+        }
         t.status = s;
-        t.updated_at = Self::now();
     }
 
     /// Register a transfer that runs in this process and start the checkpoint
@@ -692,9 +795,10 @@ impl Engine {
     /// and rewrite the whole state file every second for its own task, so
     /// eight concurrent downloads re-parsed the same file sixteen times a
     /// second. Now every running task shares one read and one write per tick.
-    fn begin_transfer(&self, id: &str) {
+    fn begin_transfer(&self, id: &str, halt: Arc<std::sync::atomic::AtomicBool>) {
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         live.running.insert(id.to_string());
+        live.halt.insert(id.to_string(), halt);
         // A resumed task starts a new measurement window.
         live.last.remove(id);
         if live.handle.is_none() {
@@ -710,6 +814,7 @@ impl Engine {
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         live.running.remove(id);
         live.last.remove(id);
+        live.halt.remove(id);
     }
 
     /// Once a second: adopt status changes from other processes, refresh live
@@ -740,6 +845,9 @@ impl Engine {
                         finished.push(id);
                         continue;
                     }
+                    // Heartbeat: lets `wait` (and another process) tell a live
+                    // transfer from a record left behind by a killed one.
+                    t.heartbeat_at = Some(Self::now());
                     // Live throughput over the last ~1s window.
                     let bytes: u64 = t.chunks.iter().map(|c| c.downloaded).sum();
                     if let Some((prev_bytes, prev_t)) = live.last.get(&id) {
@@ -763,6 +871,11 @@ impl Engine {
             {
                 let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
                 for id in finished {
+                    // Tell this process's workers to stop right now (they may be
+                    // waiting in the rate limiter for seconds of backlog).
+                    if let Some(h) = live.halt.remove(&id) {
+                        h.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     live.running.remove(&id);
                     live.last.remove(&id);
                 }
@@ -913,42 +1026,50 @@ impl Engine {
         self.persist().await
     }
 
-    /// Is a partial file still a valid prefix of what the server holds now?
+    /// Compare the validators of a partial file with what the server holds now.
     ///
     /// A URL can be overwritten in place - nightly builds, `releases/latest`,
     /// CI artifacts under a fixed name. Resuming into the old byte offsets would
     /// splice two different files together, and if the new one happens to be the
     /// same length, every later check (size on disk, total) still passes. The
     /// only cheap defence is to compare the validators before resuming.
-    async fn resume_is_valid(&self, meta: &TaskMeta) -> bool {
+    async fn check_resume(&self, meta: &TaskMeta) -> ResumeCheck {
         let has_validator = meta.etag.is_some() || meta.last_modified.is_some();
         if !has_validator && !meta.length_known {
-            return true; // nothing to compare against
+            return ResumeCheck::Valid; // nothing to compare against
         }
-        let (total, etag, lmod) =
-            match self.probe(&meta.url, &self.headers_for(meta, &meta.url)).await {
-                Ok(v) => (v.total, v.etag, v.last_modified),
-                Err(e) => {
-                    // Can't tell right now (offline, 405 on HEAD). Resuming is
-                    // still the better bet than throwing away good bytes.
-                    warn!(task_id = %meta.task_id, error = %e, "resume validation probe failed; keeping partial data");
-                    return true;
-                }
-            };
+        let headers = self.headers_for(meta, &meta.url);
+        let probe = self.probe(&meta.url, &headers);
+        let (total, etag, lmod, probe_range) = match timeout(RESUME_PROBE_TIMEOUT, probe).await {
+            Ok(Ok(v)) => (v.total, v.etag, v.last_modified, v.supports_range),
+            Ok(Err(e)) => {
+                // Can't tell right now (offline, 405 on HEAD). Resuming is
+                // still the better bet than throwing away good bytes.
+                warn!(task_id = %meta.task_id, error = %e, "resume validation probe failed; keeping partial data");
+                return ResumeCheck::Unknown;
+            }
+            Err(_) => {
+                warn!(task_id = %meta.task_id, "resume validation probe timed out; keeping partial data");
+                return ResumeCheck::Unknown;
+            }
+        };
         let len_changed = match meta.total_len {
             Some(old) if old > 0 => total > 0 && total != old,
             _ => false,
         };
         let etag_changed = matches!((&meta.etag, &etag), (Some(a), Some(b)) if a != b);
         let lm_changed = matches!((&meta.last_modified, &lmod), (Some(a), Some(b)) if a != b);
-        if len_changed || etag_changed || lm_changed {
+        // A source that used to honour Range and now answers 200 to `Range: bytes=0-`
+        // cannot be resumed byte-wise; restart as a single stream from 0.
+        let range_lost = meta.supports_range && !probe_range;
+        if len_changed || etag_changed || lm_changed || range_lost {
             info!(
-                task_id = %meta.task_id, len_changed, etag_changed, lm_changed,
-                "remote changed since the partial download; restarting from byte 0"
+                task_id = %meta.task_id, len_changed, etag_changed, lm_changed, range_lost,
+                "remote changed since the partial download; refreshing metadata and restarting from byte 0"
             );
-            false
+            ResumeCheck::Changed
         } else {
-            true
+            ResumeCheck::Valid
         }
     }
 
@@ -1217,6 +1338,127 @@ impl Engine {
         Ok(info)
     }
 
+    /// Race every candidate through `open_source` under one overall deadline.
+    ///
+    /// Selection prefers a usable non-HTML source, and among those a source that
+    /// actually honours Range (206). The old code committed to whichever
+    /// candidate answered first: a mirror that answered 200 in 0.5 s beat the
+    /// origin's 206 at 1.1 s and locked the whole task to one connection. Now a
+    /// non-range answer is held for a short grace period so a range-capable
+    /// source can replace it, and an HTML page is only used when nothing else
+    /// answered at all (so the caller can still report the HTML error).
+    async fn probe_candidates(
+        &self,
+        origin: &str,
+        candidates: &[String],
+        headers: &[(String, String)],
+        mirror_auth: bool,
+    ) -> Result<ProbeOutcome> {
+        if candidates.is_empty() {
+            bail!("no candidate URLs to probe");
+        }
+        let allow_html = self.client_options().allow_html;
+        let mut probe_futures: FuturesUnordered<_> = candidates
+            .iter()
+            .cloned()
+            .map(|c| {
+                let engine = self.clone();
+                // A mirror is a third party: it gets the request, not the token.
+                let hdrs = if c == origin {
+                    headers.to_vec()
+                } else {
+                    Self::public_headers(headers, mirror_auth)
+                };
+                async move {
+                    let r = engine.open_source(&c, &hdrs).await;
+                    (c, r)
+                }
+            })
+            .collect();
+        let deadline = tokio::time::Instant::now() + PROBE_DEADLINE;
+        let mut ranked: Vec<(String, SourceInfo)> = Vec::new();
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut best: Option<(String, SourceInfo, reqwest::Response)> = None;
+        let mut html_fallback: Option<(String, SourceInfo, reqwest::Response)> = None;
+        let mut grace_until: Option<tokio::time::Instant> = None;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline || probe_futures.is_empty() {
+                break;
+            }
+            if let Some(g) = grace_until {
+                if now >= g {
+                    break;
+                }
+            }
+            let until = match (best.is_some(), grace_until) {
+                (true, Some(g)) => g.min(deadline),
+                _ => deadline,
+            };
+            let next = tokio::select! {
+                r = probe_futures.next() => r,
+                _ = tokio::time::sleep_until(until) => None,
+            };
+            let Some((cand, r)) = next else { break };
+            match r {
+                Ok((info, resp)) => {
+                    info!(
+                        url = %cand,
+                        latency_ms = info.latency.as_millis() as u64,
+                        total = info.total,
+                        supports_range = info.supports_range,
+                        "probe ok"
+                    );
+                    let is_html = !allow_html && info.is_html_page();
+                    if is_html {
+                        if html_fallback.is_none() {
+                            html_fallback = Some((cand.clone(), info.clone(), resp));
+                        }
+                    } else {
+                        match &best {
+                            None => {
+                                let grace = if info.supports_range { PROBE_GRACE } else { PROBE_UPGRADE_GRACE };
+                                best = Some((cand.clone(), info.clone(), resp));
+                                grace_until = Some(now + grace);
+                            }
+                            Some((_, cur, _)) if !cur.supports_range && info.supports_range => {
+                                // Upgrade the single-stream fallback to a real Range source.
+                                best = Some((cand.clone(), info.clone(), resp));
+                                grace_until = Some(now + PROBE_GRACE);
+                            }
+                            _ => {}
+                        }
+                    }
+                    ranked.push((cand, info));
+                }
+                Err(e) => {
+                    warn!(url = %cand, "probe failed: {}", e);
+                    last_err = Some(e);
+                }
+            }
+        }
+        let Some((chosen_url, chosen, body)) = best.or(html_fallback) else {
+            return Err(last_err.unwrap_or_else(|| {
+                anyhow!("no candidate answered within {}s", PROBE_DEADLINE.as_secs())
+            }));
+        };
+        ranked.retain(|(u, _)| u != &chosen_url);
+        ranked.sort_by_key(|(_, i)| i.latency);
+        Ok(ProbeOutcome { chosen_url, chosen, body: Some(body), ranked })
+    }
+
+    /// Largest useful chunk count for a file of this size. Used by both
+    /// `build_chunks` and `diagnose` so "try more connections" is only suggested
+    /// when the split limit is not already reached.
+    pub(crate) fn max_chunks_for(total: u64) -> usize {
+        if total == 0 || total < 2 * MIN_CHUNK_SIZE {
+            return 1;
+        }
+        // A task can never open more than MAX_CONNECTIONS workers, so for a
+        // large file the size-derived count is not the useful connection cap.
+        ((total / MIN_CHUNK_SIZE).max(1) as usize).min(MAX_CONNECTIONS)
+    }
+
     fn build_chunks(total: u64, supports_range: bool, connections: usize) -> Vec<Chunk> {
         if total == 0 {
             // Streaming mode: single chunk, end=u64::MAX marks "unknown length"
@@ -1254,7 +1496,12 @@ impl Engine {
         u.starts_with("http") && no_query.to_ascii_lowercase().ends_with(".torrent")
     }
 
-    /// Submit a new download. Idempotent: same (url, output, headers) returns the existing task.
+/// Submit a new download. Idempotent: same (url, output, headers) returns the existing task.
+    ///
+    /// An existing `error` record (or one whose `--sha256` changed) is re-probed
+    /// and rebuilt instead of handed back forever: re-running the same `submit`
+    /// used to return the old failed task and fail identically every time.
+    #[allow(dead_code)] // used by tests; App/MCP go through submit_with
     pub async fn submit(
         &self,
         url: &str,
@@ -1266,23 +1513,142 @@ impl Engine {
         max_speed: Option<u64>,
         mirror_auth: bool,
     ) -> Result<TaskMeta> {
+        self.submit_with(url, output, candidates, connections, checksum, headers, max_speed, mirror_auth, false)
+            .await
+    }
+
+    /// `refresh = true` re-probes a `complete` (or running) task instead of
+    /// returning the existing record: the escape hatch for a fixed URL whose
+    /// content changed (nightly builds, `releases/latest`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_with(
+        &self,
+        url: &str,
+        output: &str,
+        candidates: Vec<String>,
+        connections: Option<usize>,
+        checksum: Option<String>,
+        headers: Vec<(String, String)>,
+        max_speed: Option<u64>,
+        mirror_auth: bool,
+        refresh: bool,
+    ) -> Result<TaskMeta> {
+        let url_owned = normalize_url(url);
+        let url = url_owned.as_str();
+        let torrent = Self::is_torrent_url(url);
+        let is_repo = !torrent && crate::repo::route(url).is_some();
+
         // A relative output is resolved against the work directory, never against
         // the process cwd. The GUI is launched from Finder with cwd `/`, where a
         // bare `main` became `/main` and failed with "Read-only file system"; an
         // MCP server has no meaningful cwd at all, so the work dir is the only
         // base that means the same thing in every entry point.
-        let output = resolve_output(&crate::settings::effective_download_dir(&self.work_dir), output);
+        let mut output = resolve_output(&crate::settings::effective_download_dir(&self.work_dir), output);
+        {
+            let p = Path::new(&output);
+            let dir_intent = output.ends_with('/') || p.is_dir();
+            if !torrent && !is_repo && dir_intent {
+                // `--output` pointing at a directory (or ending in `/`) means
+                // "put it in there": derive the file name from the URL instead
+                // of creating a task that dies in `start` with "Is a directory".
+                let name = crate::naming::derive_submission_output(url);
+                if name.is_empty() {
+                    bail!(
+                        "--output {} is a directory and no file name could be derived from {}; pass the full output file path",
+                        output,
+                        url
+                    );
+                }
+                output = p.join(name).to_string_lossy().into_owned();
+            }
+        }
         let output = output.as_str();
+
+        // Settings supply the defaults shared by GUI / CLI / MCP. Explicit
+        // arguments (CLI flags, MCP params, GUI dialog) still win.
+        let settings = crate::settings::load(&self.work_dir);
+        let n = connections.unwrap_or(settings.connections).clamp(1, MAX_CONNECTIONS);
+        let max_speed = match max_speed {
+            Some(v) => Some(v),
+            None => {
+                let raw = settings.profile_speed_for(settings.speed_profile).trim().to_string();
+                if raw.is_empty() {
+                    None
+                } else {
+                    crate::ratelimit::parse_speed(&raw).ok().filter(|&b| b > 0)
+                }
+            }
+        };
 
         let id = Self::task_id(url, output, &headers);
         if let Some(existing) = self.find(&id).await {
+            let checksum_changed = existing.sha256 != checksum;
+            let stale_error = existing.status == TaskStatus::Error;
+            if refresh || (stale_error && existing.kind == TaskKind::Http) || checksum_changed {
+                info!(
+                    task_id = %id, refresh, stale_error, checksum_changed,
+                    "re-probing existing task instead of returning the stale record"
+                );
+                let fresh = match existing.kind {
+                    TaskKind::Http => {
+                        let seq = if existing.status == TaskStatus::Pending {
+                            existing.status_seq
+                        } else {
+                            existing.status_seq.wrapping_add(1)
+                        };
+                        self.build_http_meta(
+                            id,
+                            url.to_string(),
+                            candidates,
+                            output.to_string(),
+                            n,
+                            checksum,
+                            headers,
+                            max_speed,
+                            mirror_auth,
+                            Some(existing.created_at),
+                            seq,
+                        )
+                        .await?
+                    }
+                    TaskKind::Repo | TaskKind::Torrent => {
+                        let mut m = existing;
+                        for c in &mut m.chunks {
+                            c.downloaded = 0;
+                            c.done = false;
+                        }
+                        if m.kind == TaskKind::Repo {
+                            m.total_len = None;
+                            m.length_known = false;
+                            m.checksum_passed = None;
+                        }
+                        m.error = None;
+                        m.speed_bps = None;
+                        m.eta_secs = None;
+                        m.max_speed = max_speed;
+                        m.connections = Some(n);
+                        m.headers = headers;
+                        m.mirror_auth = mirror_auth;
+                        m.heartbeat_at = None;
+                        m.active_pid = None;
+                        if m.status != TaskStatus::Pending {
+                            m.status_seq = m.status_seq.wrapping_add(1);
+                            m.status = TaskStatus::Pending;
+                        }
+                        m.updated_at = Self::now();
+                        m
+                    }
+                };
+                self.upsert(fresh.clone()).await?;
+                return Ok(fresh);
+            }
             info!(task_id = %id, "task already exists, returning existing");
             return Ok(existing);
         }
 
         // BitTorrent has no HEAD/Range semantics: create the task directly and let
         // the bt engine fill in size and progress once the metadata is resolved.
-        if Self::is_torrent_url(url) {
+        if torrent {
             let now = Self::now();
             let meta = TaskMeta {
                 task_id: id,
@@ -1301,6 +1667,9 @@ impl Engine {
                 last_modified: None,
                 content_type: None,
                 chunks: vec![Chunk { index: 0, start: 0, end: u64::MAX, downloaded: 0, done: false }],
+                connections: Some(n),
+                heartbeat_at: None,
+                active_pid: None,
                 status: TaskStatus::Pending,
                 sha256: checksum,
                 checksum_passed: None,
@@ -1350,6 +1719,9 @@ impl Engine {
                 last_modified: None,
                 content_type: None,
                 chunks: vec![Chunk { index: 0, start: 0, end: u64::MAX, downloaded: 0, done: false }],
+                connections: Some(n),
+                heartbeat_at: None,
+                active_pid: None,
                 status: TaskStatus::Pending,
                 sha256: None,
                 checksum_passed: None,
@@ -1366,66 +1738,50 @@ impl Engine {
             return Ok(meta);
         }
 
-        // Probe ALL candidates in parallel, use the first one that answers, and
-        // give the others a short grace period so a mirror that is only slightly
-        // slower is still ranked. Then rank by response latency (fastest first).
-        // This is the highest-leverage step: a fast mirror can be 10-25x faster
-        // than origin.
-        //
-        // Waiting for every candidate used to mean waiting for the slowest one:
-        // four GitHub candidates measured 1.4-3.2 s, so every submit paid 3.2 s
-        // even though the fastest source was known after 1.4 s. The rest of the
-        // list is only used for multi-source fallback, which a slightly late
-        // answer contributes nothing to.
-        let origin = url.to_string();
-        let mut probe_futures: FuturesUnordered<_> = candidates
-            .iter()
-            .cloned()
-            .map(|c| {
-                let engine = self.clone();
-                // A mirror is a third party: it gets the request, not the token.
-                let hdrs = if c == origin {
-                    headers.clone()
-                } else {
-                    Self::public_headers(&headers, mirror_auth)
-                };
-                async move {
-                    let r = engine.open_source(&c, &hdrs).await;
-                    (c, r)
-                }
-            })
-            .collect();
-        let mut ranked: Vec<(String, SourceInfo)> = Vec::new();
-        let mut last_err = None;
-        let mut winner: Option<(String, SourceInfo, reqwest::Response)> = None;
-        let mut grace_until: Option<tokio::time::Instant> = None;
-        loop {
-            let next = match grace_until {
-                None => probe_futures.next().await,
-                Some(d) => tokio::select! {
-                    r = probe_futures.next() => r,
-                    _ = tokio::time::sleep_until(d) => None,
-                },
-            };
-            let Some((cand, r)) = next else { break };
-            match r {
-                Ok((info, resp)) => {
-                    info!(url = %cand, latency_ms = info.latency.as_millis() as u64, total = info.total, "probe ok");
-                    if winner.is_none() {
-                        grace_until = Some(tokio::time::Instant::now() + PROBE_GRACE);
-                        winner = Some((cand.clone(), info.clone(), resp));
-                    }
-                    ranked.push((cand, info));
-                }
-                Err(e) => {
-                    warn!(url = %cand, "probe failed: {}", e);
-                    last_err = Some(e);
-                }
-            }
-        }
-        let Some((chosen_url, chosen, body)) = winner else {
-            return Err(last_err.unwrap_or_else(|| anyhow!("no usable URL")));
-        };
+        let meta = self
+            .build_http_meta(
+                id,
+                url.to_string(),
+                candidates,
+                output.to_string(),
+                n,
+                checksum,
+                headers,
+                max_speed,
+                mirror_auth,
+                None,
+                0,
+            )
+            .await?;
+        self.upsert(meta.clone()).await?;
+        Ok(meta)
+    }
+
+    /// Probe every candidate and build a fresh, zero-progress HTTP task record.
+    ///
+    /// Shared by `submit`, `submit --refresh` and the remote-change restart in
+    /// `start`: on a changed upstream file the whole description (length,
+    /// validators, Range support, candidate ranking, chunk layout) has to be
+    /// rebuilt, not just the byte counters. Keeping the old metadata was why a
+    /// changed file dead-ended in "answered 200 to a Range request ... refusing
+    /// to mix bytes" forever.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_http_meta(
+        &self,
+        id: String,
+        origin: String,
+        candidates: Vec<String>,
+        output: String,
+        connections: usize,
+        checksum: Option<String>,
+        headers: Vec<(String, String)>,
+        max_speed: Option<u64>,
+        mirror_auth: bool,
+        created_at: Option<u64>,
+        status_seq: u64,
+    ) -> Result<TaskMeta> {
+        let outcome = self.probe_candidates(&origin, &candidates, &headers, mirror_auth).await?;
+        let ProbeOutcome { chosen_url, chosen, body, ranked } = outcome;
         // Refuse a page before any task record exists. Saving the HTML and
         // reporting `complete` is the worst possible answer: an agent then
         // hands the caller a "video" that is a 1.4 MB web page. The escape
@@ -1440,20 +1796,17 @@ impl Engine {
                 chosen.content_type.as_deref().unwrap_or("text/html")
             );
         }
-        ranked.sort_by_key(|(_, i)| i.latency);
-
         let (total, supports_range, etag, last_modified) =
             (chosen.total, chosen.supports_range, chosen.etag.clone(), chosen.last_modified.clone());
         let length_known = chosen.length_known;
         let content_type = chosen.content_type.clone();
-        // Remove the winner from the pool it is about to be compared against.
-        ranked.retain(|(u, _)| u != &chosen_url);
 
-        // Multi-source: several mirrors holding byte-identical copies can serve DIFFERENT
-        // chunks at the same time, which is how P2SP-style tools saturate a link that any
-        // single source caps well below. Only safe when every source proves identity via
-        // the same length AND the same validator (ETag / Last-Modified) - otherwise a
-        // stale mirror would silently mix bytes into the file.
+        // Multi-source: several mirrors holding byte-identical copies can serve
+        // DIFFERENT chunks at the same time, which is how P2SP-style tools
+        // saturate a link that any single source caps well below. Only safe when
+        // every source proves identity via the same length AND the same validator
+        // (ETag / Last-Modified) - otherwise a stale mirror would silently mix
+        // bytes into the file.
         let can_parallel = total > 0 && (etag.is_some() || last_modified.is_some());
         let mut same: Vec<String> = Vec::new();
         let mut other: Vec<String> = Vec::new();
@@ -1471,26 +1824,26 @@ impl Engine {
         ordered.extend(same);
         ordered.extend(other);
         for c in &candidates {
-            if !ordered.contains(c) { ordered.push(c.clone()); }
+            if !ordered.contains(c) {
+                ordered.push(c.clone());
+            }
         }
-        let candidates = ordered;
         if parallel_sources > 1 {
             info!(sources = parallel_sources, "multi-source enabled: chunks will span mirrors");
         }
 
-        let n = connections.unwrap_or(DEFAULT_CONNECTIONS);
-        let chunks = Self::build_chunks(total, supports_range, n);
+        let chunks = Self::build_chunks(total, supports_range, connections);
         let now = Self::now();
         let meta = TaskMeta {
             task_id: id.clone(),
             kind: TaskKind::Http,
             url: chosen_url,
-            origin: origin.clone(),
-            candidates,
+            origin,
+            candidates: ordered,
             parallel_sources,
             headers,
             mirror_auth,
-            output: output.to_string(),
+            output,
             total_len: Some(total),
             length_known,
             supports_range,
@@ -1498,6 +1851,9 @@ impl Engine {
             last_modified,
             content_type,
             chunks,
+            connections: Some(connections),
+            heartbeat_at: None,
+            active_pid: None,
             status: TaskStatus::Pending,
             sha256: checksum,
             checksum_passed: None,
@@ -1505,16 +1861,50 @@ impl Engine {
             max_speed,
             eta_secs: None,
             error: None,
-            status_seq: 0,
-            created_at: now,
+            status_seq,
+            created_at: created_at.unwrap_or(now),
             updated_at: now,
             removed_at: None,
         };
-        self.upsert(meta.clone()).await?;
         // The probe already opened the file on the chosen source: keep that
         // response so the first chunk continues it instead of asking again.
-        self.prime(&meta.task_id, &meta.url, body).await;
+        if let Some(resp) = body {
+            self.prime(&meta.task_id, &meta.url, resp).await;
+        }
         Ok(meta)
+    }
+
+    /// Rebuild an HTTP task after its remote file changed: re-probe the same
+    /// candidate list with fresh metadata, same task id/output/options.
+    async fn rebuild_http_task(&self, base: &TaskMeta) -> Result<TaskMeta> {
+        let origin = if base.origin.trim().is_empty() {
+            base.url.clone()
+        } else {
+            base.origin.clone()
+        };
+        let mut candidates = base.candidates.clone();
+        if candidates.is_empty() {
+            candidates.push(base.url.clone());
+        }
+        let connections = base
+            .connections
+            .unwrap_or_else(|| crate::settings::load(&self.work_dir).connections)
+            .clamp(1, MAX_CONNECTIONS);
+        let seq = base.status_seq.wrapping_add(1);
+        self.build_http_meta(
+            base.task_id.clone(),
+            origin,
+            candidates,
+            base.output.clone(),
+            connections,
+            base.sha256.clone(),
+            base.headers.clone(),
+            base.max_speed,
+            base.mirror_auth,
+            Some(base.created_at),
+            seq,
+        )
+        .await
     }
 
     /// Keep an already-open response for the chunk that starts at byte 0.
@@ -1571,6 +1961,41 @@ impl Engine {
             self.reset_progress(id).await?;
         }
 
+        // Only one process may write a task at a time. Kernel-held advisory
+        // lock: released automatically when the owner dies, so a killed
+        // download is immediately resumable instead of waiting out a stale
+        // timestamp, and a live download can never be double-written.
+        let lease = match TaskLease::acquire(&self.work_dir, id).await {
+            Some(l) => l,
+            None => {
+                // A previous owner that was just paused/cancelled notices on its
+                // next 1 Hz sync tick and exits. When the task is not `active`,
+                // wait out that wind-down instead of immediately returning a
+                // paused snapshot as if the start had succeeded. 10 s covers a
+                // worker that was blocked in an 8 s stall read when pause landed.
+                let mut got = None;
+                let status = self.find(id).await.map(|m| m.status);
+                if status.is_some_and(|s| s != TaskStatus::Active) {
+                    for _ in 0..40 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        self.sync().await;
+                        if let Some(l) = TaskLease::acquire(&self.work_dir, id).await {
+                            got = Some(l);
+                            break;
+                        }
+                    }
+                }
+                match got {
+                    Some(l) => l,
+                    None => {
+                        info!(task_id = %id, "task is already being transferred by another process; observing");
+                        return self.find(id).await.ok_or_else(|| anyhow!("task not found: {}", id));
+                    }
+                }
+            }
+        };
+        let _lease = lease;
+
         // BitTorrent is a different transport entirely: hand off to its own engine.
         if meta.kind == TaskKind::Torrent {
             return crate::bt::start(self, id).await;
@@ -1578,14 +2003,26 @@ impl Engine {
         if meta.kind == TaskKind::Repo {
             return crate::repo_task::start(self, id).await;
         }
-        // NOTE: we intentionally allow re-starting an `active` task. A leftover `active`
-        // status means the previous process died; re-entering is safe because completed
-        // chunks are skipped via their `done` flag. This is what makes resume work.
+        // A leftover `active` status without a lease holder means the previous
+        // process died; re-entering is safe because completed chunks are skipped
+        // via their `done` flag. This is what makes resume work.
 
         let meta = self.find(id).await.ok_or_else(|| anyhow!("task not found: {}", id))?;
         let partial_before: u64 = meta.chunks.iter().map(|c| c.downloaded).sum();
-        if partial_before > 0 && !self.resume_is_valid(&meta).await {
-            self.reset_progress(id).await?;
+        if partial_before > 0 && matches!(self.check_resume(&meta).await, ResumeCheck::Changed) {
+            // The upstream file is not what the partial bytes belong to. Clear
+            // the task and re-probe: keeping the old length/ETag/chunk layout
+            // guaranteed a permanent "answered 200 ... refusing to mix bytes".
+            match self.rebuild_http_task(&meta).await {
+                Ok(fresh) => {
+                    self.upsert(fresh).await?;
+                }
+                Err(e) => {
+                    return Err(self
+                        .fail(id, format!("remote changed since the partial download, and re-probing the source failed: {}", e))
+                        .await);
+                }
+            }
         }
 
         {
@@ -1650,9 +2087,12 @@ impl Engine {
         let candidates = meta.candidates.clone();
         let chunk_indices: Vec<usize> = meta.chunks.iter().filter(|c| !c.done).map(|c| c.index).collect();
 
+        // Set by the first worker that fails, or by the checkpoint loop when a
+        // pause/cancel is observed: every worker stops instead of continuing.
+        let give_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Background periodic persistence: flush in-memory chunk progress to disk every 1s
         // so an abrupt kill (or power loss) can resume from the last checkpoint.
-        self.begin_transfer(id);
+        self.begin_transfer(id, give_up.clone());
 
         let engine = self.clone();
         // One bucket shared by every connection: `--max-speed` means the task
@@ -1674,9 +2114,6 @@ impl Engine {
         // against 0.5 s when every connection is fast.
         let workers = chunk_indices.len().max(1);
         let queue = Arc::new(tokio::sync::Mutex::new(chunk_indices));
-        // Set by the first worker that fails: the others finish their current
-        // piece and stop, so a dead task does not keep downloading.
-        let give_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let joined: Result<Vec<()>> = try_join_all((0..workers).map(|_| {
             let engine = engine.clone();
             let task_id = task_id.clone();
@@ -2037,8 +2474,18 @@ impl Engine {
             // was replaced mid-transfer, a compliant server answers the whole new
             // body (200) instead of bytes at an offset that no longer means the
             // same thing; the 200 handling below then refuses to mix them.
-            if resume_at > 0 && !streaming && meta.supports_range {
-                if let Some(tag) = meta.etag.as_deref() {
+            //
+            // Only when this chunk already holds bytes from an earlier request:
+            // a fresh sub-range request (`chunk.start > 0`, downloaded == 0) is
+            // not a resume, and RFC 9110 has no meaning for If-Range there.
+            // A weak ETag (`W/"..."`) can never satisfy If-Range (the RFC
+            // requires a strong comparison), so it is skipped; Last-Modified is
+            // used instead when present.
+            if !streaming && chunk.downloaded > 0 && meta.supports_range {
+                if let Some(tag) = meta.etag.as_deref().filter(|t| {
+                    let t = t.trim_start();
+                    !t.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("W/"))
+                }) {
                     req = req.header(reqwest::header::IF_RANGE, tag);
                 } else if let Some(lm) = meta.last_modified.as_deref() {
                     req = req.header(reqwest::header::IF_RANGE, lm);
@@ -2304,7 +2751,23 @@ impl Engine {
                 // Throttle BEFORE writing: the bucket is shared by every
                 // chunk, so the cap is the process total. Sleeping here
                 // (not inside the file lock) keeps connections independent.
-                limiter.acquire(n).await;
+                // Race the wait against the halt switch: a paused task with
+                // seconds of throttle backlog must stop in ~50 ms, not after
+                // draining the bucket (which kept the task lease held and made
+                // an immediate `start` after `pause` bounce off "already being
+                // transferred").
+                if give_up.load(Ordering::Relaxed) {
+                    let _ = out.flush().await;
+                    return Err(anyhow!("{}", HALTED));
+                }
+                let acquired = tokio::select! {
+                    _ = limiter.acquire(n) => true,
+                    _ = wait_flagged(give_up) => false,
+                };
+                if !acquired {
+                    let _ = out.flush().await;
+                    return Err(anyhow!("{}", HALTED));
+                }
                 // The handle is private to this chunk, so no lock and no shared
                 // cursor: seek/write touch only this chunk's byte range.
                 out.seek(std::io::SeekFrom::Start(pos))
@@ -2424,7 +2887,11 @@ impl Engine {
                 }
                 t.speed_bps = bps;
                 t.eta_secs = eta;
-                t.updated_at = Self::now();
+                let now = Self::now();
+                if t.status == TaskStatus::Active {
+                    t.heartbeat_at = Some(now);
+                }
+                t.updated_at = now;
             } else {
                 return;
             }
@@ -2612,11 +3079,72 @@ impl Engine {
 /// download dir from `settings.json` (the state dir by default), never to the
 /// process cwd, which is `/` for an app launched from Finder and undefined for
 /// an MCP server.
+/// Give a bare host/path an `https://` scheme.
+///
+/// `repo` already tolerated `github.com/o/r`; plain HTTP submit did not, and a
+/// URL without a scheme failed deep inside reqwest as "relative URL without a
+/// base" after three pointless retries. Leading/trailing whitespace and
+/// surrounding quotes (an agent quoting a path/URL literally) are stripped.
+pub(crate) fn normalize_url(raw: &str) -> String {
+    let mut u = raw.trim();
+    if u.len() >= 2 {
+        let b = u.as_bytes();
+        if (b[0] == b'\'' && b[u.len() - 1] == b'\'')
+            || (b[0] == b'"' && b[u.len() - 1] == b'"')
+        {
+            u = u[1..u.len() - 1].trim();
+        }
+    }
+    if u.is_empty() || u.contains("://") {
+        return u.to_string();
+    }
+    if let Some(rest) = u.strip_prefix("//") {
+        return format!("https://{}", rest);
+    }
+    // Magnet links and other explicit schemes (`magnet:?`, `file:`) keep as-is.
+    let lower = u.to_ascii_lowercase();
+    if lower.starts_with("magnet:") || lower.starts_with("http:") || lower.starts_with("https:") {
+        return u.to_string();
+    }
+    if u.starts_with('/') || u.starts_with('.') || u.starts_with('~') {
+        // A local path, not a URL: leave it so the caller reports a URL error
+        // instead of silently pointing at file:// via https://.
+        return u.to_string();
+    }
+    format!("https://{}", u)
+}
+
+/// Expand a leading `~` / `~/...` against `$HOME`, and strip surrounding
+/// quotes. An agent passing `~/Downloads/x.bin` expects the home directory, not
+/// a literal directory named `~` inside the state dir.
+fn expand_tilde(output: &str) -> String {
+    let mut s = output.trim();
+    if s.len() >= 2 {
+        let b = s.as_bytes();
+        if (b[0] == b'\'' && b[s.len() - 1] == b'\'')
+            || (b[0] == b'"' && b[s.len() - 1] == b'"')
+        {
+            s = s[1..s.len() - 1].trim();
+        }
+    }
+    if s == "~" || s.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let home = PathBuf::from(home);
+            if s == "~" {
+                return home.to_string_lossy().into_owned();
+            }
+            return home.join(&s[2..]).to_string_lossy().into_owned();
+        }
+    }
+    s.to_string()
+}
+
 pub(crate) fn resolve_output(work_dir: &Path, output: &str) -> String {
-    if Path::new(output).is_absolute() {
-        output.to_string()
+    let expanded = expand_tilde(output);
+    if Path::new(&expanded).is_absolute() {
+        expanded
     } else {
-        work_dir.join(output).to_string_lossy().into_owned()
+        work_dir.join(expanded).to_string_lossy().into_owned()
     }
 }
 
@@ -2718,6 +3246,9 @@ mod tests {
             last_modified: None,
             content_type: None,
             chunks: vec![Chunk { index: 0, start: 0, end: 99, downloaded, done: false }],
+            connections: None,
+            heartbeat_at: None,
+            active_pid: None,
             status,
             sha256: None,
             checksum_passed: None,
@@ -4067,5 +4598,199 @@ mod tests {
             "took {:?}",
             t0.elapsed()
         );
+    }
+
+
+    // ---------------------------------------------------------------
+    // Reliability fixes (0.2.15): URL/output normalisation, probe
+    // preference, If-Range, and idempotent submit.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn normalize_url_adds_scheme_and_strips_quotes() {
+        assert_eq!(
+            normalize_url("  \"https://example.com/a b\"  "),
+            "https://example.com/a b"
+        );
+        assert_eq!(normalize_url("'example.com/x'"), "https://example.com/x");
+        assert_eq!(normalize_url("//cdn.example.com/x"), "https://cdn.example.com/x");
+        assert_eq!(normalize_url("magnet:?xt=urn:btih:abc"), "magnet:?xt=urn:btih:abc");
+        assert_eq!(normalize_url("/local/path"), "/local/path");
+        assert_eq!(normalize_url(""), "");
+    }
+
+    #[test]
+    fn resolve_output_expands_tilde_and_keeps_absolute_paths() {
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap();
+        assert_eq!(
+            resolve_output(Path::new("/work"), "~/Downloads/x.bin"),
+            format!("{}/Downloads/x.bin", home)
+        );
+        assert_eq!(
+            resolve_output(Path::new("/work"), "\"~/a b.bin\""),
+            format!("{}/a b.bin", home)
+        );
+        assert_eq!(resolve_output(Path::new("/work"), "sub/x.bin"), "/work/sub/x.bin");
+        assert_eq!(resolve_output(Path::new("/work"), "/abs/x.bin"), "/abs/x.bin");
+    }
+
+    #[test]
+    fn max_chunks_for_respects_the_512k_floor() {
+        assert_eq!(Engine::max_chunks_for(0), 1);
+        assert_eq!(Engine::max_chunks_for(2 * MIN_CHUNK_SIZE - 1), 1);
+        assert_eq!(Engine::max_chunks_for(2 * MIN_CHUNK_SIZE), 2);
+        assert_eq!(Engine::max_chunks_for(10 * MIN_CHUNK_SIZE), 10);
+        assert_eq!(
+            Engine::max_chunks_for(1000 * MIN_CHUNK_SIZE),
+            MAX_CONNECTIONS,
+            "cannot exceed the connection cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_prefers_a_range_source_and_ignores_html_pages() {
+        let base = serve(|req| {
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            if path.ends_with("/html") {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 22\r\nConnection: close\r\n\r\n<html>login</html></html>".to_vec()
+            } else if path.ends_with("/plain") {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                // open_source only needs headers; body may be short.
+                ranged(0, 999, 1000, b"x", "v1")
+            }
+        })
+        .await;
+        let dir = tmp_dir("probe-pref");
+        let engine = Engine::new(dir).unwrap();
+        let html = format!("{}/html", base);
+        let plain = format!("{}/plain", base);
+        let rng = format!("{}/range", base);
+        let outcome = engine
+            .probe_candidates(&plain, &[html.clone(), plain.clone(), rng.clone()], &[], false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.chosen_url, rng, "the 206 source must win over plain 200");
+        assert!(outcome.chosen.supports_range);
+        assert!(outcome.ranked.iter().all(|(u, _)| u != &rng), "chosen is not repeated in ranked");
+    }
+
+    #[tokio::test]
+    async fn if_range_is_sent_only_when_resuming_with_a_strong_validator() {
+        let full: Vec<u8> = (0..100u8).collect();
+        let seen: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let seen_in_handler = seen.clone();
+        let full_in_handler = full.clone();
+        let base = serve(move |req| {
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            let if_range = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("if-range:"))
+                .map(|l| l.split_once(':').map(|x| x.1.trim().to_string()).unwrap_or_default())
+                .unwrap_or_default();
+            seen_in_handler.lock().unwrap().insert(path.clone(), if_range);
+            let (start, end) = range_of(req).unwrap_or((0, Some(full_in_handler.len() as u64 - 1)));
+            let end = end.unwrap_or(full_in_handler.len() as u64 - 1).min(full_in_handler.len() as u64 - 1);
+            let body = &full_in_handler[start as usize..=end as usize];
+            let etag = if path.ends_with("/weak") { "W/\"v1\"" } else { "\"v1\"" };
+            let mut r = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                start, end, full_in_handler.len(), body.len(), etag
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        })
+        .await;
+
+        let dir = tmp_dir("if-range");
+        let engine = Engine::new(dir.clone()).unwrap();
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let limiter = Limiter::unlimited();
+
+        // (path, strong etag?, chunk start, downloaded so far) -> expected If-Range
+        let cases = [
+            ("/weak", Some("W/\"v1\""), 0u64, 20u64, None),
+            ("/strong", Some("\"v1\""), 0, 20, Some("\"v1\"")),
+            ("/fresh", Some("\"v1\""), 50, 0, None),
+        ];
+        for (i, (path, etag, start, downloaded, expect)) in cases.iter().enumerate() {
+            let id = format!("ifr{}", i);
+            let out = dir.join(format!("{}.bin", id));
+            std::fs::write(&out, &full).unwrap();
+            let url = format!("{}{}", base, path);
+            let mut m = meta(&id, TaskStatus::Active, 1, *downloaded);
+            m.url = url.clone();
+            m.origin = url.clone();
+            m.candidates = vec![url.clone()];
+            m.etag = etag.map(str::to_string);
+            m.output = out.to_string_lossy().into_owned();
+            m.chunks = vec![Chunk { index: 0, start: *start, end: 99, downloaded: *downloaded, done: false }];
+            engine.upsert(m).await.unwrap();
+            engine
+                .download_chunk_once(&id, 0, std::slice::from_ref(&url), &limiter, 0, &flag)
+                .await
+                .unwrap();
+            let got = seen.lock().unwrap().get(*path).cloned();
+            assert_eq!(
+                got.as_deref().filter(|s| !s.is_empty()),
+                *expect,
+                "unexpected If-Range for {}",
+                path
+            );
+            assert_eq!(std::fs::read(&out).unwrap(), full, "body must land intact for {}", path);
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_fills_in_a_file_name_for_directory_output_and_is_idempotent() {
+        let body = b"0123456789";
+        let base = serve(move |_req| ranged(0, 9, 10, body, "v1")).await;
+        let url = format!("{}/file.bin", base);
+        let dir = tmp_dir("dir-output");
+        let existing = dir.join("downloads");
+        std::fs::create_dir_all(&existing).unwrap();
+        let engine = Engine::new(dir.clone()).unwrap();
+
+        let m = engine
+            .submit(&url, existing.to_str().unwrap(), vec![url.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(Path::new(&m.output), existing.join("file.bin"), "directory intent derives the name");
+
+        let again = engine
+            .submit(&url, existing.to_str().unwrap(), vec![url.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(again.task_id, m.task_id);
+        assert_eq!(again.status, m.status);
+        assert_eq!(again.status_seq, m.status_seq, "plain re-submit returns the same record");
+        assert_eq!(engine.state.lock().await.len(), 1, "re-submit must not duplicate");
+
+        // A task whose previous attempt errored is re-probed instead of
+        // handing back the stale error forever.
+        engine.fail(&m.task_id, "boom".to_string()).await;
+        let fresh = engine
+            .submit(&url, existing.to_str().unwrap(), vec![url.clone()], Some(1), None, vec![], None, false)
+            .await
+            .unwrap();
+        assert_eq!(fresh.status, TaskStatus::Pending, "stale error record is rebuilt");
+        assert!(fresh.error.is_none());
+        assert!(fresh.status_seq > m.status_seq);
     }
 }

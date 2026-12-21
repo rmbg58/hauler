@@ -103,6 +103,18 @@ pub struct TaskMeta {
     #[serde(default)]
     pub content_type: Option<String>,
     pub chunks: Vec<Chunk>,
+    /// Connection count resolved at submit time. Kept so a remote-change
+    /// refresh rebuilds the same chunk split the user originally asked for.
+    #[serde(default)]
+    pub connections: Option<usize>,
+    /// Unix time of the last heartbeat from the process that owns an `active`
+    /// transfer. Refreshed about once a second while a download runs, so a
+    /// crashed/killed writer is distinguishable from a live one immediately.
+    #[serde(default)]
+    pub heartbeat_at: Option<u64>,
+    /// PID of the process that owns the `active` transfer, when known.
+    #[serde(default)]
+    pub active_pid: Option<u32>,
     pub status: TaskStatus,
     pub sha256: Option<String>,
     /// Set to Some(true) only when a checksum was provided AND verification passed.
@@ -169,6 +181,10 @@ pub struct TaskResult {
     /// "unverified" means an unknown-length stream ended - it may be truncated.
     pub integrity: String,
     pub error: Option<String>,
+    /// True when `wait` gave up waiting on a task that is still running. It is
+    /// NOT a failure: `ok` stays true and `status` is `active`/`pending`.
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 impl TaskResult {
@@ -194,6 +210,7 @@ impl TaskResult {
             sha256_verified: meta.checksum_passed,
             integrity: integrity_of(meta),
             error: meta.error.clone(),
+            timed_out: false,
         }
     }
 }

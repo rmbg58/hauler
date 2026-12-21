@@ -149,12 +149,13 @@ hauler submit "https://example.com/model.gguf" --output ~/models/model.gguf --sh
 ```json
 {"ok":true,"task_id":"t_9c1f4a8e2b3d","kind":"http","status":"complete","complete":true,
  "total_len":4294967296,"downloaded":4294967296,"speed_bps":null,"eta_secs":null,
- "path":"/Users/you/models/model.gguf","sha256_verified":true,"integrity":"sha256","error":null}
+ "path":"/Users/you/models/model.gguf","sha256_verified":true,"integrity":"sha256","error":null,"timed_out":false}
 ```
 
 字段含义：`complete` 只有在每个分片都到齐（且校验通过）时为真；`integrity` 说明完成是怎么被证明的
 （`sha256` / `size` / `git_sha1` / `unverified`）；`sha256_verified` 只在提供了 `--sha256` 时非空。
-**不要把"文件非空"当成成功**，看 `complete` 与 `integrity`。
+**不要把"文件非空"当成成功**，看 `complete` 与 `integrity`。`wait` 超时不是失败：返回
+`ok:true, complete:false, timed_out:true`，任务仍在后台运行，再 `wait` 一次即可。
 
 `submit` 立刻返回 `task_id`；`--start` 会让它跑完并返回最终结果。也可以分步做，这在 agent 场景里更有用 ——
 提交（拿到 id）与执行（占用时间）解耦，调用方超时之后可以用 `start` 从断点继续：
@@ -200,7 +201,7 @@ GUI 左侧栏底部的「设置」可以改默认下载目录、默认连接数�
 绝对路径永远优先。也可以直接编辑这个文件（留空 `download_dir` 就等于状态目录）：
 
 ```json
-{"download_dir":"/Users/you/Downloads","connections":16,"max_speed":"","theme":"system"}
+{"download_dir":"/Users/you/Downloads","connections":16,"max_speed":"","speed_profile":"smart","theme":"system"}
 ```
 
 需要访问私有仓库或受限数据集时，在「添加下载 → 高级选项」里填写 Token。它只用于这一次下载，不会写入配置文件。
@@ -253,10 +254,10 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 
 | 工具 | 作用 |
 |---|---|
-| `download_submit` | 提交下载（`url`、`output`、`connections`、`sha256`、`no_mirror`、`headers`、`bearer`、`max_speed`、`mirror_auth`、`start`） |
+| `download_submit` | 提交下载（`url`、`output`、`connections`、`sha256`、`no_mirror`、`headers`、`bearer`、`max_speed`、`mirror_auth`、`refresh`、`start`） |
 | `download_start` | 开始或恢复任务 |
 | `download_status` | 查询进度与可靠完成标志 |
-| `download_wait` | 阻塞等待，返回最终结果 |
+| `download_wait` | 阻塞等待到完成或超时：超时返回 `ok:true, timed_out:true`，任务继续在后台运行 |
 | `download_list` | 列出所有任务 |
 | `download_pause` | 暂停，进度保留 |
 | `download_cancel` | 取消任务（已下载内容保留） |
@@ -270,7 +271,7 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 
 | 命令 | 说明 | 关键参数 |
 |---|---|---|
-| `submit` | 提交下载任务 | `--output`（必填）、`-c/--connections`、`--sha256`、`--bearer`、`-H/--header`、`--max-speed`、`--no-mirror`、`--mirror-auth`、`--start` |
+| `submit` | 提交下载任务 | `--output`（必填，`~` 会展开，指向目录时自动取名）、`-c/--connections`、`--sha256`、`--bearer`、`-H/--header`、`--max-speed`、`--no-mirror`、`--mirror-auth`、`--refresh`、`--start` |
 | `repo` | 下载 GitHub 仓库（先试归档，再逐文件） | `--token`（或 `GITHUB_TOKEN`）、`-c`、`--max-speed`、`--ref`、`--subdir`、`--no-archive` |
 | `start` | 开始或续传 | `<task_id>` |
 | `status` | 查询进度 | `<task_id>` |
@@ -288,7 +289,10 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 
 全局参数：`--dir`（状态目录，同时是默认输出位置；等价于环境变量 `HAULER_DIR`）。
 
-所有命令的 stdout 只有一个 JSON 对象，日志与诊断信息全部走 stderr —— agent 可以无条件 `json.loads(stdout)`。
+所有下载与状态类子命令（`submit` / `start` / `status` / `wait` / `list` / `pause` / `cancel` / `diagnose` /
+`remove` / `repo`）的 stdout 都只有一个 JSON 对象（失败也是 `{"ok":false,"error":...}`，退出码 1；
+用法错误退出码 2），日志与诊断信息全部走 stderr —— agent 可以无条件 `json.loads(stdout)`。
+`--help` / `--version` 与 `install` 保持人类可读文本；`mcp` 走 MCP 协议，`gui` 不向 stdout 输出。
 
 ---
 
@@ -302,13 +306,13 @@ Skill 是兜底通道，也是给 agent 的**决策依据** —— MCP 的 tool 
 | 输出文件被外部删除 | 任务仍是 `complete`，但 `start` 会发现文件不在了并重新下载，而不是返回旧的"成功" |
 | 输出目录不可写 / 已被删除 | 任务直接置为 `error` 并给出失败的路径，不会永远停在 `active` |
 | 状态文件损坏或被截断 | 备份为 `tasks.json.corrupt` 并告警，不会把空列表回写覆盖原有任务 |
-| 多个 agent 同时操作同一任务 | `wait` 只在没有进程写入时才接管，不会启动第二个写入者 |
-| 远端文件在两次运行之间被替换 | 续传前用一次 `Range: bytes=0-` GET 取回 `ETag` / `Last-Modified` / 长度，与创建任务时记录的值比对，变了就作废旧分片重下，绝不把旧字节拼进新文件 |
+| 多个 agent 同时操作同一任务 | 每个任务持有 `<dir>/.task-locks/<id>.lock`，第二个写入者只观察不并发写；`wait` 发现持有者进程已死（`kill -9`）立即接管，心跳超过 15 秒判定挂起后接管，接管以 detached 子进程继续，调用方超时不会打断下载 |
+| 远端文件在两次运行之间被替换 | 续传前用一次带 10 秒超时的 `Range: bytes=0-` GET 取回 `ETag` / `Last-Modified` / 长度（以及是否仍支持 Range），与任务记录比对，变了就重新探测元数据并从字节 0 重下，绝不把旧字节拼进新文件。续传请求只对已有字节的分片带 `If-Range`，弱 ETag 自动跳过 |
 | 服务器传输中途挂住（不回 FIN，也不发数据） | 分片级空闲超时判失败并重试，任务不会永远停在 `active`。阈值随往返延迟和重试次数自适应（3–60 秒，每次失败翻倍），重试优先换到下一个镜像。本机回环基准中，挂住一条连接的恢复时间从约 61 s 降到约 3.5 s |
 | 服务器返回 416 | 明确报"远端文件比分片短，已在上游变更"，而不是把所有候选试一遍再报一句"全部失败" |
 | 源站按连接限速 | 多连接分片，收益接近线性（实测 2.1x） |
 | 个别连接明显偏慢 | 空闲的工作连接从最慢的分片里接管后半段，不再等它独自拖尾。本机回环基准中，8 连接里 1 条只有 1/7 速度时，完成时间从约 3.0 s 降到 0.6–0.9 s（全部正常时 0.3–0.4 s）；实际收益取决于链路 |
-| 有多个镜像 | 不再先做一轮 HEAD 探测：直接对各候选发 `Range: bytes=0-` GET，第一个成功响应就开始下载（206 证明支持 Range，`Content-Range` 给出总长），其余候选按延迟作为回退；不同分片可同时来自不同镜像，原站永远是最后回退 |
+| 有多个镜像 | 不再先做一轮 HEAD 探测：直接对各候选发 `Range: bytes=0-` GET（总截止 15 秒），优先选支持 Range 的 206 源；非 Range 的 200 源只保留约 0.9 秒等待更好的源，HTML 页面只在无其它候选时回退报错；其余候选按延迟作为回退，不同分片可同时来自不同镜像，原站永远是最后回退 |
 | 私有资源 / 受限模型 | `--bearer` 或 `-H` 注入请求头；凭据随任务持久化，续传时无需重传 |
 | 需要限制带宽 | `--max-speed` 是进程级总量上限（令牌桶），不是每连接限速 |
 | GitHub 仓库 | `submit` 自动识别仓库页 / `tree` / codeload 归档并路由到 repo 模式（GUI 同理），每文件独立校验、独立续传、blob 级去重 |
@@ -506,7 +510,7 @@ HAULER_THEME=dark hauler gui
 ## 安全说明
 
 - **无遥测、无后台外联。** 除了你提交的 URL 与下文的镜像候选，hauler 不连接任何主机。
-- **镜像即第三方。** `ghfast.top`、`hf-mirror.com`、清华 TUNA、npmmirror 等镜像替你取文件，
+- **镜像即第三方。** `gh-proxy.com`、`ghfast.top`、`hf-mirror.com`、阿里云 PyPI、清华 TUNA、npmmirror 等镜像替你取文件，
   它们不应该看到你的凭据。因此凡是名字里带 `auth` / `cookie` / `token` / `key` / `secret` /
   `session` / `signature` / `credential` / `password` 的请求头，**只在请求原站时发送**，
   任何镜像候选都收不到。少数只在其镜像上才可解析的受限源可以用 `--mirror-auth` 放开这一限制 ——
@@ -541,7 +545,7 @@ HAULER_THEME=dark hauler gui
 
 ## 从源码构建
 
-需要 Rust 1.75+。
+需要 Rust 1.89+（标准库的 `File::lock` / `File::try_lock`）。
 
 ```bash
 git clone https://github.com/rmbg58/hauler

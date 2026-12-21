@@ -275,13 +275,38 @@ pub fn codex_remove_block(text: &str) -> String {
 
 const SKILL_MD: &str = include_str!("skill.md");
 
+/// Single-quote a path for a POSIX shell only when it is not obviously safe,
+/// so the rendered command works when the download dir contains spaces.
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 fn write_skill(dir: &Path, opts: &Options) -> Result<PathBuf> {
     let skill_dir = dir.join("hauler");
     let path = skill_dir.join("SKILL.md");
     std::fs::create_dir_all(&skill_dir)?;
     // The skill text carries the download dir so the agent does not have to
     // invent one (and so every invocation agrees on where files land).
-    let body = SKILL_MD.replace("{{HAULER_BIN}}", &opts.binary.to_string_lossy())
+    //
+    // Every command example uses `{{HAULER_CMD}}`, which already pins `--dir`:
+    // the old template told agents to call `hauler submit ...` with no --dir,
+    // so from an agent's cwd (`/` or a random project) hauler silently created
+    // `./downloads` there - or failed on a read-only cwd - instead of using
+    // the directory registered at install time.
+    let hauler_cmd = format!(
+        "{} --dir {}",
+        shell_quote(&opts.binary.to_string_lossy()),
+        shell_quote(&opts.download_dir.to_string_lossy())
+    );
+    let body = SKILL_MD
+        .replace("{{HAULER_CMD}}", &hauler_cmd)
+        .replace("{{HAULER_BIN}}", &opts.binary.to_string_lossy())
         .replace("{{DOWNLOAD_DIR}}", &opts.download_dir.to_string_lossy());
     std::fs::write(&path, body)?;
     Ok(path)

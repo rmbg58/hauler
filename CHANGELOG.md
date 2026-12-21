@@ -2,6 +2,52 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.2.15 — 2026-12-21
+
+针对 0.2.14 可靠性评估（`EVALUATION-0.2.14.md`）里会直接导致下载失败或 agent 误判的问题做集中修复。
+
+**面向 agent 的契约**
+
+- 所有下载/状态类命令（含参数错误、缺少子命令、运行失败）stdout 都恰好一个 JSON 对象：失败为 `{"ok":false,"error":...}` 并退出码 1（用法错误 2），`--help` / `--version` / `install` 保持人类可读，`mcp` / `gui` 不适用。错误信息展开完整原因链。此前 clap 用法错误和部分 `Err` 走 stderr 纯文本，agent 解析 stdout 直接崩。
+- `install` 写入 SKILL.md 的命令示例统一加 `--dir <下载目录>`，命令前缀由 `{{HAULER_CMD}}` 渲染并正确处理含空格/引号的路径。agent 不再因为漏传 `--dir` 去读空的状态目录，误以为提交失败。
+- `wait` 超时不再伪装成失败：返回 `ok:true, complete:false, timed_out:true`，`status` 保持 `active` / `pending`，退出码 0；下载在后台继续，再 `wait` 或 `status` 即可。`submit --start` 同语义。`TaskResult` 新增 `timed_out` 字段。
+- 不写 scheme 的 URL（`raw.githubusercontent.com/...`）、带引号或前后空白的 URL 自动规范化；`--output` 支持 `~` / `~/...` 展开，指向已存在目录或以 `/` 结尾时从 URL 自动派生文件名，不再建出必然失败的「Is a directory」任务。
+
+**进程、租约与心跳**
+
+- 每个运行中的任务持有独立锁文件 `<dir>/.task-locks/<task_id>.lock`（`File::try_lock`）。第二个 `start` 抢不到锁时只观察状态，不会两个进程写同一个输出文件。`pause` 后立刻 `start` 会短暂重试等待旧进程退出。
+- 旧进程的 worker 如果正卡在限速器的令牌桶里（低速上限下，暂停后可能要等几秒甚至更久才释放租约），现在限速等待与 halt 开关竞速，暂停后约 50 ms 内被叫停，租约迅速释放。
+- 状态记录新增 `heartbeat_at` 与 `active_pid`：活跃任务每秒刷新心跳，checkpoint 循环发现任务被暂停/取消时通知本进程 worker 停止。`wait` 判断接管时：pid 已死（`kill -9`）立即接管，活 pid 但心跳超过 15 秒判为挂起；没有这些字段的旧记录退回 90 秒窗口。
+- `wait` 不再在调用方进程内直接跑传输：需要接管时以 detached 子进程（`hauler --dir <dir> ... start <id>`，转发 `--proxy` / `--insecure` / `--cacert` 等网络参数）启动并轮询，MCP/CLI 调用被超时取消后下载仍然继续。
+
+**续传与远端变化**
+
+- `If-Range` 只在「该分片已有字节、正在续传、源支持 Range」时发送，且跳过弱 ETag（`W/"..."`，RFC 9110 不允许用于 If-Range），改用 `Last-Modified`；全新的子区间请求不再带 `If-Range`。修复了弱 ETag 源（如本机测试服务器/部分对象存储）续传被服务器回 200 拒绝的问题。
+- `start` 发现本地已有部分字节时先做一次带 10 秒超时的远端校验（长度、ETag、Last-Modified、是否仍支持 Range）；任一项变化就作废旧元数据、重新探测并从字节 0 重下，而不是用旧分片撞 416 或「answered 200」。探测失败则保留部分数据继续尝试。
+- `submit` 幂等：同一 URL + 输出已存在时原样返回旧记录，不重复建任务；上次状态为 `error` 的 HTTP 任务或 `--sha256` 变化会自动重新探测。新增 `submit --refresh`（MCP `refresh`）强制重新探测，适合 nightly 构建这类固定 URL 内容会变的场景。
+- 探测阶段有 15 秒总截止时间（之前单个挂住的候选可拖住 `submit` 很久）。同一轮探测中优先选支持 Range（206）且非 HTML 的源：非 Range 源只保留约 0.9 秒等待更好的源出现；HTML 页面只在没有任何其它候选时作为回退交给后续「returns an HTML page」错误。
+- 分片下限从 1 MiB 降到 512 KiB（小文件也能多连接）；`diagnose` 新增 `max_useful_connections`，不再对已经切到最小分片的文件建议「加连接」；空闲阈值下限从 3 秒提高到 8 秒，避免 16 连接共用跨境链路时误杀。
+
+**镜像、GitHub 与设置**
+
+- 新增 `files.pythonhosted.org`（阿里云 PyPI → 清华 TUNA → 原站）与 `raw.githubusercontent.com`（gh-proxy → hk.gh-proxy → 原站）镜像规则。
+- `repo` 模式无 token 时逐文件与归档下载都会在候选镜像间轮换（原站兜底），token 仍只发往 GitHub 域名；修复 codeload 链接中分支名带 `/`（`refs/heads/feature/x`）被截断的问题；GitHub API 请求加 45 秒 × 3 次重试并遵守 `Retry-After`；逐文件 206 校验 `Content-Range` 起点、处理 416/408/429/5xx。
+- `settings.json` 真正成为 CLI / MCP / GUI 的统一默认来源：`connections`（默认 16）和速度档位（smart / throttle / turbo）在 `submit` 时生效，显式参数仍然优先。此前 CLI/MCP 完全忽略这两项。
+- `repo` 大文件分片上限从 6 提高到 16（每片 4 MiB）；分片拼装改为「读分片 → 写最终文件 → 同步更新 SHA-1」单遍完成，去掉拼完再全量读一遍做校验的额外 IO。
+
+**独立复核补充**
+
+- 不带任何子命令的 `hauler` 也输出 JSON（`ok:false`，退出码 2），不再只向 stderr 打帮助文本，兑现「每条命令 stdout 只有一个 JSON」的约定；补回文件末尾换行。
+- `wait` / `submit --start` 对「记录为 complete 但文件被删除或截断」的任务会重新拉起下载，而不是直接返回旧的 complete（0.2.15 把 `submit --start` 改走 detached `wait` 时曾丢掉 `start` 原有的这段检查）。
+- 暂停后立即 `start` 等待旧租约释放的窗口从 3 秒延长到 10 秒，覆盖 worker 正好卡在 8 秒空闲读超时里的情况。
+- 弱 ETag 判定改为大小写不敏感（`w/` 同样不作 If-Range）；源码构建要求修正为 Rust 1.89+。
+
+**测试**
+
+- 评估里两条 P2 仍保持原样：P2-17（探测阶段 429 的 `Retry-After` 仍封顶 10 秒、最多 3 次——现在整轮探测另有 15 秒总截止，单源长限流会更快失败并转投镜像）；P2-18（仍严格拒绝非 identity 的 `Content-Encoding`，未增加单流自动解压开关；需要额外解压依赖，且严格拒绝是防止分片拼坏的安全默认）。
+
+- 新增 14 个回归测试（共 126 个）：URL 规范化、`~` 展开、512 KiB 分片下限、探测优选 Range 且跳过 HTML、If-Range 仅用于强校验续传、目录输出自动命名与 submit 幂等/错误重建、`should_take_over` 心跳/死 pid/旧记录回退、PyPI 与 raw.githubusercontent 镜像规则、codeload 嵌套 ref。另用本地故障服务器实测了弱 ETag 续传、探测 15 秒超时、`pause` 后改远端文件大小再立即 `start` 重下并逐字节一致、`kill -9` 后 `wait` 自动接管。
+
 ## 0.2.14 — 2026-12-15
 
 独立评估（0.2.13）列出的问题全部修掉。行为变化集中在一处判断上：**状态是过去时，不能当成现在时**。

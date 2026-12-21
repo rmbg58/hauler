@@ -19,7 +19,21 @@ mod settings;
 
 use clap::Parser;
 
-fn main() -> anyhow::Result<()> {
+/// Print the one JSON object a failing CLI command owes its caller, then exit.
+///
+/// Before this, `main` returned `anyhow::Result` and any `?` error went only to
+/// stderr (`Error: ...`) with an EMPTY stdout - directly violating the promise
+/// every agent-facing doc makes ("every command prints one JSON object on
+/// stdout, so the caller can always json.loads it").
+fn fail_json(message: &str, code: i32) -> ! {
+    use std::io::Write;
+    let obj = serde_json::json!({ "ok": false, "error": message });
+    println!("{}", obj);
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+fn main() {
     // Logs to stderr ONLY - stdout is reserved for JSON / MCP protocol
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -35,24 +49,76 @@ fn main() -> anyhow::Result<()> {
     // panicked on `unreachable!()`. Reported symptom: the window never showed up,
     // or flashed for a fraction of a second. Let clap decide what the subcommand is
     // - it also makes `--dir` work for every subcommand instead of only some.
-    let cli = cli::Cli::parse();
+    //
+    // try_parse (not parse): an argument error is also an error a machine
+    // caller must be able to parse, so it is reported as JSON on stdout like
+    // every other failure. --help / --version stay human-readable.
+    let cli = match cli::Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            match e.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    let _ = e.print();
+                    std::process::exit(0);
+                }
+                ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                    // No subcommand is a usage error, not a help request: machine
+                    // callers still expect the single JSON object on stdout.
+                    fail_json("missing subcommand; run `hauler --help` for usage", 2);
+                }
+                _ => {
+                    let msg = e.render().to_string();
+                    fail_json(msg.trim(), e.exit_code());
+                }
+            }
+        }
+    };
     let work_dir = std::path::PathBuf::from(&cli.dir);
 
-    // MCP server owns its own runtime and stdio transport.
+    // MCP server owns its own runtime and stdio transport. Stdout is the
+    // protocol channel here: never write JSON error objects to it.
     if matches!(&cli.command, cli::Commands::Mcp {}) {
-        let rt = tokio::runtime::Runtime::new()?;
-        return rt.block_on(mcp_server::serve(work_dir));
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("hauler mcp: {}", e);
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = rt.block_on(mcp_server::serve(work_dir)) {
+            eprintln!("hauler mcp: {:#}", e);
+            std::process::exit(1);
+        }
+        return;
     }
 
     // GUI mode (feature-gated): eframe owns a native event loop and must run on
     // the process main thread.
     #[cfg(feature = "gui")]
     if matches!(&cli.command, cli::Commands::Gui {}) {
-        let rt = tokio::runtime::Runtime::new()?;
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("hauler gui: {}", e);
+                std::process::exit(1);
+            }
+        };
         let _guard = rt.enter(); // let the GUI's Handle::current() work
-        return gui::run(work_dir);
+        if let Err(e) = gui::run(work_dir) {
+            eprintln!("hauler gui: {:#}", e);
+            std::process::exit(1);
+        }
+        return;
     }
 
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(cli.run())
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => fail_json(&format!("{:#}", e), 1),
+    };
+    if let Err(e) = rt.block_on(cli.run()) {
+        // `{:#}` prints the whole context chain on one line: agents read this
+        // string, they do not see stderr.
+        fail_json(&format!("{:#}", e), 1);
+    }
 }

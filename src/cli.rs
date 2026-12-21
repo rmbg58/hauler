@@ -72,6 +72,10 @@ pub enum Commands {
         /// third party and only the origin should see your token.
         #[arg(long)]
         mirror_auth: bool,
+        /// Re-probe and re-download even if a task for this URL/output already
+        /// exists (use when a fixed URL's content changed, e.g. nightly builds).
+        #[arg(long)]
+        refresh: bool,
     },
     /// Download a GitHub repository file-by-file: parallel, per-file verified, resumable
     Repo {
@@ -303,9 +307,9 @@ impl Cli {
             Commands::Submit { .. } | Commands::Start { .. } | Commands::Repo { .. }
         );
         let app = if needs_network {
-            App::new_with(work_dir.clone(), self.client_options(&work_dir))?
+            App::new_with(work_dir.clone(), client_options.clone())?
         } else {
-            App::new_state_only(work_dir.clone())?
+            App::new_state_only(work_dir.clone())?.with_spawn_options(client_options.clone())
         };
 
         match self.command {
@@ -333,6 +337,7 @@ impl Cli {
                 start: start_now,
                 max_speed,
                 mirror_auth,
+                refresh,
             } => {
                 let headers = parse_headers(&header, bearer.as_deref())?;
                 let cap = match max_speed.as_deref() {
@@ -340,12 +345,13 @@ impl Cli {
                     None => None,
                 };
                 let r = app
-                    .submit(&url, &output, connections, sha256, no_mirror, headers, cap, mirror_auth)
+                    .submit(&url, &output, connections, sha256, no_mirror, headers, cap, mirror_auth, refresh)
                     .await?;
                 if start_now {
-                    let _ = app.start(&r.task_id).await;
+                    // The transfer runs in a detached child (see App::wait), so
+                    // it survives this command's own timeout being killed.
                     let r = app.wait(&r.task_id, 3600).await?;
-                    println!("{}", serde_json::to_string(&r)?);
+                    emit_result(&r)?;
                 } else {
                     println!("{}", serde_json::to_string(&r)?);
                 }
@@ -381,7 +387,8 @@ impl Cli {
                 .await?;
                 println!("{}", serde_json::to_string(&out)?);
                 if !out.ok {
-                    anyhow::bail!("{} file(s) failed; see files_failed in the JSON above", out.files_failed.len());
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    std::process::exit(1);
                 }
             }
             Commands::Start { id } => {
@@ -394,7 +401,7 @@ impl Cli {
             }
             Commands::Wait { id, timeout } => {
                 let r = app.wait(&id, timeout).await?;
-                println!("{}", serde_json::to_string(&r)?);
+                emit_result(&r)?;
             }
             Commands::List {} => {
                 let r = app.list().await?;
@@ -419,6 +426,19 @@ impl Cli {
         }
         Ok(())
     }
+}
+
+/// Print one TaskResult as the command's only stdout JSON. A task result with
+/// `ok:false` (failed, canceled) exits 1 so shell callers can rely on the exit
+/// code; a wait timeout is `ok:true, complete:false, timed_out:true` and exits 0.
+fn emit_result(r: &crate::model::TaskResult) -> Result<()> {
+    println!("{}", serde_json::to_string(r)?);
+    if !r.ok {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// Agents spawn MCP servers with no login shell and an unspecified working

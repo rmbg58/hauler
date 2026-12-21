@@ -19,7 +19,7 @@ pub struct SubmitParams {
     /// Output file path (absolute recommended). For torrents and GitHub repositories
     /// this is the target directory.
     pub output: String,
-    /// Number of parallel connections (default 8, max 64)
+    /// Number of parallel connections (default from settings.json, 16; max 64)
     #[serde(default)]
     pub connections: Option<usize>,
     /// Expected SHA-256 checksum for integrity verification
@@ -45,6 +45,11 @@ pub struct SubmitParams {
     /// that answer exclusively through their mirror.
     #[serde(default)]
     pub mirror_auth: bool,
+    /// Re-probe and re-download even if this URL/output already has a task
+    /// (for fixed URLs whose content changed). An existing failed task is
+    /// always re-probed automatically.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -114,7 +119,7 @@ impl DownloadMcpServer {
 
 #[tool_router]
 impl DownloadMcpServer {
-    #[tool(description = "Submit a download task. Accepts http(s) URLs and magnet links. Returns task_id with candidates (mirrors). Set start=true to begin immediately.")]
+    #[tool(description = "Submit a download task. Accepts http(s) URLs and magnet links. Returns task_id with candidates (mirrors). Set start=true to begin immediately; if the wait times out the download keeps running and the result has timed_out=true (call download_wait to continue).")]
     async fn download_submit(&self, Parameters(p): Parameters<SubmitParams>) -> String {
         let headers = match crate::cli::parse_headers(
             p.headers.as_deref().unwrap_or(&[]),
@@ -132,7 +137,7 @@ impl DownloadMcpServer {
         };
         let result = self
             .app
-            .submit(&p.url, &p.output, p.connections, p.sha256, p.no_mirror, headers, cap, p.mirror_auth)
+            .submit(&p.url, &p.output, p.connections, p.sha256, p.no_mirror, headers, cap, p.mirror_auth, p.refresh)
             .await;
         let mut v = match result {
             Ok(r) => serde_json::to_value(&r).unwrap_or_default(),
@@ -159,7 +164,7 @@ impl DownloadMcpServer {
         json_of(self.app.status(&p.id).await)
     }
 
-    #[tool(description = "Block until a task finishes, then return the final structured result including checksum verification.")]
+    #[tool(description = "Wait until a task finishes or timeout expires. A timeout is NOT a failure: returns ok=true, complete=false, timed_out=true, status=active; the download keeps running, call download_wait again.")]
     async fn download_wait(&self, Parameters(p): Parameters<WaitParams>) -> String {
         json_of(self.app.wait(&p.id, p.timeout).await)
     }
@@ -223,7 +228,7 @@ impl DownloadMcpServer {
 }
 
 // Keep the version literal in sync with Cargo.toml (the macro rejects expressions).
-#[tool_handler(name = "hauler", version = "0.2.14",
+#[tool_handler(name = "hauler", version = "0.2.15",
     instructions = "High-performance agent-native downloader. Multi-connection Range download with automatic mirror routing, optional BitTorrent/magnet support, auth headers, aggregate bandwidth caps (max_speed), reliable completion detection, and structured JSON output. GitHub repository and archive URLs are automatically routed to fast per-file repo mode when passed to download_submit; use download_repo only when you need an explicit token, ref or subdirectory override. Use download_submit then download_wait.")]
 impl ServerHandler for DownloadMcpServer {}
 

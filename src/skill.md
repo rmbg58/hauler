@@ -12,6 +12,11 @@ Default download directory: `{{DOWNLOAD_DIR}}`
 JSON on stdout, checks integrity, resumes from byte offsets, and routes through
 mirrors for GitHub / HuggingFace / PyPI / npm.
 
+Every download/status invocation prints a single JSON object on stdout,
+including failures (`ok:false`, `error` explains why). Exit status is 0 on
+success, 1 when the task or command failed, 2 on usage errors; stderr carries
+logs only. `--help`, `--version`, `install`, `mcp` and `gui` are the exceptions.
+
 ## Use it instead of curl or wget when
 
 - the file is larger than a few megabytes, or the link is cross-border / slow;
@@ -26,39 +31,39 @@ Plain `curl -O` is still fine for a few KB or a quick probe.
 
 ```bash
 # Single file. Returns {"task_id": ...} immediately; --start runs it to completion.
-{{HAULER_BIN}} submit "<url>" --output "<path>" --sha256 <hex> --start
+{{HAULER_CMD}} submit "<url>" --output "<path>" --sha256 <hex> --start
 
 # Check progress / wait for a result (JSON).
-{{HAULER_BIN}} status <task_id>
-{{HAULER_BIN}} wait   <task_id> --timeout 3600
+{{HAULER_CMD}} status <task_id>
+{{HAULER_CMD}} wait   <task_id> --timeout 3600
 
 # Interrupt and continue later; no bytes are re-downloaded.
-{{HAULER_BIN}} pause  <task_id>
-{{HAULER_BIN}} start  <task_id>
+{{HAULER_CMD}} pause  <task_id>
+{{HAULER_CMD}} start  <task_id>
 
 # A whole GitHub repository. Just submit the URL: repository pages, tree URLs,
 # codeload zip/tar links and repo archive URLs are routed to repo mode AUTOMATICALLY.
 # --output is the destination DIRECTORY. Do not ask the user which mode to use.
-{{HAULER_BIN}} submit "https://codeload.github.com/owner/name/zip/refs/heads/main" --output "<dir>" --start
+{{HAULER_CMD}} submit "https://codeload.github.com/owner/name/zip/refs/heads/main" --output "<dir>" --start
 
 # Only when you need an explicit token, ref or subdirectory override:
-{{HAULER_BIN}} repo "https://github.com/owner/name" "<dir>" --token "$GITHUB_TOKEN"
+{{HAULER_CMD}} repo "https://github.com/owner/name" "<dir>" --token "$GITHUB_TOKEN"
 
 # Private / gated assets.
-{{HAULER_BIN}} submit "<url>" --output "<path>" --bearer "$TOKEN" --start
+{{HAULER_CMD}} submit "<url>" --output "<path>" --bearer "$TOKEN" --start
 
 # Leave bandwidth for other work: process-wide cap, not per connection.
-{{HAULER_BIN}} submit "<url>" --output "<path>" --max-speed 5M --start
+{{HAULER_CMD}} submit "<url>" --output "<path>" --max-speed 5M --start
 
 # Clean up records once you have read the result. Files are kept unless
 # --delete-file is passed.
-{{HAULER_BIN}} remove <task_id>
-{{HAULER_BIN}} remove --finished
+{{HAULER_CMD}} remove <task_id>
+{{HAULER_CMD}} remove --finished
 ```
 
 ## Reading the result
 
-Every command prints one JSON object. The fields that matter:
+Every command prints exactly one JSON object. The fields that matter:
 
 | field | meaning |
 |---|---|
@@ -67,6 +72,7 @@ Every command prints one JSON object. The fields that matter:
 | `kind` | `http`, `repo` or `torrent`. A `repo` task's `path` is a directory. |
 | `speed_bps`, `eta_secs` | live throughput and estimate; `null` when idle |
 | `error` | human-readable reason when `ok` is false |
+| `timed_out` | true when `wait` hit its timeout; this is NOT a failure (`ok` stays true, `status` is `active`/`pending`, the download keeps running — call `wait` again or `status`) |
 
 Do not treat a non-zero file size as success. If `complete` is false, the file
 on disk is a partial that can be resumed — call `start` again later rather than
@@ -88,8 +94,16 @@ re-downloading from zero.
   commands (and the GUI) share it safely.
 - Relative `--output` paths are resolved against the download directory from
   `<download dir>/settings.json` (the state dir when unset), not the process cwd.
-  Prefer absolute paths anyway. The same settings file supplies default connection
-  count and speed cap to all three entry points; no token is stored there.
+  A leading `~` is expanded. If `--output` is an existing directory or ends in
+  `/`, the file name is derived from the URL and placed inside it. Prefer full
+  absolute paths anyway. The same settings file supplies default connection
+  count (16) and speed cap to all three entry points; no token is stored there.
+- Submitting the same URL + output again returns the existing task instead of
+  duplicating it. Pass `--refresh` to force a re-probe and restart when a fixed
+  URL now serves different content; a failed task is re-probed automatically.
+- URLs missing a scheme (`example.com/file.zip`) are accepted and treated as
+  `https://`. Mirrors cover GitHub / codeload / raw.githubusercontent.com,
+  HuggingFace, files.pythonhosted.org (aliyun + TUNA), pypi.org and npm.
 - A page URL is refused, not saved: `submit` fails with "returns an HTML page"
   when the response is `text/html` and is not an attachment. Do not retry it and
   do not lower the guard unless the user explicitly wants the page itself
@@ -102,6 +116,9 @@ re-downloading from zero.
 - A response with `Content-Encoding` other than `identity` is refused: range
   offsets would describe compressed bytes, so no file could be assembled. Do not
   work around it; fix the proxy/origin that re-encodes the body.
+- `wait` timing out is normal for long files: it returns `timed_out:true` with
+  exit code 0 and the transfer continues in the background. Do not treat it as
+  an error or re-submit; wait again or poll `status`.
 - Remove finished records after reading them, so a long-lived workspace does not
   accumulate thousands of entries. `remove` refuses a task that is still
   running — `cancel` it first.
